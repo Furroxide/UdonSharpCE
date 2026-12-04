@@ -20,6 +20,8 @@ namespace UdonSharp.CE.NetPhysics
         public NetPhysicsWorld World;
         [Tooltip("When off, the recorder keeps recording and publishing but reports neutral input, as if nothing were pressed. For a driver who should not be steering right now, e.g. one standing outside the arena.")]
         public bool InputEnabled = true;
+        [Tooltip("Use Drop for the desktop handbrake. VR uses Grab. Directional dodge stays available on the second Jump.")]
+        public bool SeparateDesktopBrake = true;
         [Tooltip("Fewest input frames carried by each packet. A packet carries more than this whenever the send interval needs it: enough to repeat everything the previous packet held, so a single dropped packet does not leave a hole in the receiver's buffer.")]
         public int RedundantFrames = 10;
         [Tooltip("Upper bound on this recorder's publish rate in Hz. The effective rate is also limited by InputBytesPerSecondBudget.")]
@@ -37,6 +39,7 @@ namespace UdonSharp.CE.NetPhysics
         // is indistinguishable on arrival from a real packet describing ten frames of neutral input.
         [UdonSynced] private byte[] _inputPacket = new byte[0];
         [UdonSynced] private int _packetSequence;
+        [UdonSynced] private int _packetPlayerId = -1;
 
         private InputFrame[] _recentInputs;
         private int _head;
@@ -44,13 +47,15 @@ namespace UdonSharp.CE.NetPhysics
         private int _lastRecordedFrame;
         private float _lastSendTime;
         private int _lastProcessedSequence;
+        private int _lastProcessedPlayerId = -1;
 
         private InputFrame _currentInput;
         private NetVehicle _vehicle;
+        private bool _inVR;
 
         // VRChat's own framing for the synced byte[] and the sequence int on top of the payload. Only
         // used to size the packet against the bandwidth budget, so an estimate is enough.
-        private const int PacketOverheadBytes = 12;
+        private const int PacketOverheadBytes = 16;
 
         // Frames kept for resending. A packet never carries more than it holds, and the count travels
         // in a single byte, so this must stay at or below 255.
@@ -105,6 +110,8 @@ namespace UdonSharp.CE.NetPhysics
         private void Start()
         {
             _vehicle = GetComponent<NetVehicle>();
+            VRCPlayerApi local = Networking.LocalPlayer;
+            _inVR = local != null && local.IsValid() && local.IsUserInVR();
 
             // Sized for the longest send interval, not for RedundantFrames: a ring that only held one
             // packet's nominal worth had already overwritten the frames a slower send rate needed.
@@ -117,8 +124,8 @@ namespace UdonSharp.CE.NetPhysics
             _lastSendTime = -9999f;
             _currentInput = new InputFrame();
 
-            if (World == null && _vehicle != null)
-                World = _vehicle.World;
+            if (World == null)
+                World = _vehicle != null ? _vehicle.ResolveWorld() : GetComponentInParent<NetPhysicsWorld>();
         }
 
         private void Update()
@@ -153,12 +160,16 @@ namespace UdonSharp.CE.NetPhysics
 
         public override void InputGrab(bool value, UdonInputEventArgs args)
         {
-            _handbrakeHeld = value;
+            if (_inVR || !SeparateDesktopBrake)
+                _handbrakeHeld = value;
         }
 
         public override void InputDrop(bool value, UdonInputEventArgs args)
         {
-            _dodgeHeld = value;
+            if (!_inVR && SeparateDesktopBrake)
+                _handbrakeHeld = value;
+            else
+                _dodgeHeld = value;
         }
 
         /// <summary>
@@ -251,7 +262,7 @@ namespace UdonSharp.CE.NetPhysics
         /// </summary>
         public void RecordAndSend()
         {
-            if (World == null || _recentInputs == null)
+            if (World == null || World.ControlsLocked || _recentInputs == null)
                 return;
 
             // This ran on every client with no driver check at all. VRChat discards a non-owner's writes
@@ -345,6 +356,27 @@ namespace UdonSharp.CE.NetPhysics
             _currentInput.DodgeY = 0;
         }
 
+        /// <summary>Discards buttons, axes and packets left by a previous driver.</summary>
+        public void _ClearInput()
+        {
+            _moveHorizontal = 0f;
+            _moveVertical = 0f;
+            ClearPacketHistory();
+        }
+
+        internal void ClearPacketHistory()
+        {
+            _jumpHeld = false;
+            _boostHeld = false;
+            _handbrakeHeld = false;
+            _dodgeHeld = false;
+            _head = 0;
+            _recordedCount = 0;
+            _lastSendTime = -9999f;
+            if (_currentInput != null)
+                ClearCurrentInput();
+        }
+
         /// <summary>
         /// How many of the most recent input frames a packet has to carry.
         /// </summary>
@@ -406,9 +438,9 @@ namespace UdonSharp.CE.NetPhysics
             // Frames are recorded once per physics step and at most once per simulation frame, so the
             // slower of the two is how quickly they can accumulate.
             float recordInterval = Time.fixedDeltaTime;
-            if (World != null && World.TickRate > 0)
+            if (World != null)
             {
-                float tickDelta = 1f / World.TickRate;
+                float tickDelta = 1f / World.EffectiveTickRate;
                 if (tickDelta > recordInterval)
                     recordInterval = tickDelta;
             }
@@ -437,6 +469,10 @@ namespace UdonSharp.CE.NetPhysics
             }
 
             _inputPacket = packet;
+            VRCPlayerApi local = Networking.LocalPlayer;
+            if (local == null || !local.IsValid())
+                return;
+            _packetPlayerId = local.playerId;
             _packetSequence++;
 
             // The owner gets no OnDeserialization for its own serialization, so a recorder used on its own
@@ -445,11 +481,7 @@ namespace UdonSharp.CE.NetPhysics
             // takes it from the buffer, so on the authority the looped-back frames filled the driver's
             // buffer slot to the brim and were shuffled along one by one, forever, to be read by nobody.
             if (_vehicle == null)
-            {
-                VRCPlayerApi local = Networking.LocalPlayer;
-                if (local != null && local.IsValid())
-                    World.ReceiveInput(local.playerId, packet);
-            }
+                World.ReceiveInput(_packetPlayerId, packet);
 
             RequestSerialization();
         }
@@ -460,31 +492,18 @@ namespace UdonSharp.CE.NetPhysics
                 return;
 
             // Sequence 0 is the compiled-in default, so it is never a packet anyone sent.
-            if (_packetSequence == 0 || _packetSequence == _lastProcessedSequence)
+            if (_packetSequence == 0 || (_packetSequence == _lastProcessedSequence && _packetPlayerId == _lastProcessedPlayerId))
+                return;
+
+            VRCPlayerApi owner = Networking.GetOwner(gameObject);
+            if (owner == null || !owner.IsValid() || owner.playerId != _packetPlayerId)
+                return;
+            if (_vehicle != null && _vehicle.OwnerPlayerId != _packetPlayerId)
                 return;
 
             _lastProcessedSequence = _packetSequence;
-
-            // Keyed by the vehicle's published driver id, because that is what the simulation looks this
-            // input up by. Falling back to the GameObject's owner is only for a recorder used without a
-            // vehicle; during an ownership handover the two can disagree for a round trip, and filing
-            // the packet under the wrong id hands one player's input to another player's car.
-            int senderId = -1;
-            if (_vehicle != null)
-            {
-                senderId = _vehicle.OwnerPlayerId;
-            }
-            else
-            {
-                VRCPlayerApi owner = Networking.GetOwner(gameObject);
-                if (owner != null && owner.IsValid())
-                    senderId = owner.playerId;
-            }
-
-            if (senderId < 0)
-                return;
-
-            World.ReceiveInput(senderId, _inputPacket);
+            _lastProcessedPlayerId = _packetPlayerId;
+            World.ReceiveInput(_packetPlayerId, _inputPacket);
         }
     }
 }

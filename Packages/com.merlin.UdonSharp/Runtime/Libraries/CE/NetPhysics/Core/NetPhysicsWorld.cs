@@ -21,6 +21,7 @@ namespace UdonSharp.CE.NetPhysics
         /// subject to at all.
         /// </summary>
         public const int ManualSyncMaxBytes = 280496;
+        public const int MaximumTickRate = 500;
 
         [Header("Simulation")]
         public int TickRate = 60;
@@ -34,6 +35,8 @@ namespace UdonSharp.CE.NetPhysics
         [Header("Clock")]
         [Tooltip("Frames of drift from the shared server clock tolerated before the local frame counter is resynchronised and history dropped.")]
         public int ClockResyncThresholdFrames = 20;
+        [Tooltip("After this much silence from a driver, the vehicle coasts on neutral input.")]
+        public float InputTimeoutSeconds = 0.6f;
 
         [Header("Sync (Owner)")]
         public float StateSendRate = 15f;
@@ -51,8 +54,11 @@ namespace UdonSharp.CE.NetPhysics
         public bool IsMaster => Networking.IsMaster;
 
         public int CurrentFrame => _currentFrame;
+        public int EffectiveTickRate => Mathf.Clamp(TickRate, 1, MaximumTickRate);
+        public int EffectiveTickCap => Mathf.Max(Mathf.Max(1, MaxTicksPerFrame), Mathf.CeilToInt(EffectiveTickRate * Time.fixedDeltaTime));
         public float SimulationTime => _clock != null ? _clock.SimulationTime : 0f;
         public int EntityCount => _entityCount;
+        public bool ControlsLocked => _controlsLocked;
 
         public NetPhysicsEntity[] Entities => _entities;
 
@@ -108,18 +114,23 @@ namespace UdonSharp.CE.NetPhysics
         private NetPhysicsEntity[] _entities;
         private int _entityCount;
 
-        // Set when an entity registers or leaves; the automatic ids are worked out again before they are
-        // next used. See EnsureEntityIds.
+        // Existing IDs stay stable so buffered state can never be applied to a different body.
         private bool _entityIdsDirty;
+        private int _nextAutomaticId;
+        private bool _controlsLocked;
+        private int _firstInputFrame = int.MinValue;
+        private int _firstStateFrame = int.MinValue;
 
         private void Start()
         {
             EnsureEntityCapacity(Mathf.Max(1, MaxEntities));
-            _clock = new PhysicsClock(TickRate);
+            _clock = new PhysicsClock(EffectiveTickRate);
             _history = new FrameHistory(Mathf.Max(1, HistorySize), _entities.Length);
             _tempSnapshot = new PhysicsSnapshot(_entities.Length);
             _inputBuffer = new InputBuffer();
+            _inputBuffer.MaxInputAgeFrames = Mathf.Max(1, Mathf.CeilToInt(InputTimeoutSeconds * EffectiveTickRate));
             _inputPredictor = new InputPredictor();
+            _inputPredictor.MaxInputSilenceSeconds = Mathf.Max(.02f, InputTimeoutSeconds);
 
             _stateCompressor = new StateCompressor();
             _stateCompressor.WorldMin = transform.position + StateBoundsMin;
@@ -132,8 +143,14 @@ namespace UdonSharp.CE.NetPhysics
 
             _currentFrame = GetServerFrame();
 
-            // Entities that registered before this ran have ids from here on. Any that register later
-            // are folded in, and everything renumbered to match, before ids are next used.
+            // Reserve IDs for scene children even when their own Start is deferred or they are inactive.
+            NetPhysicsEntity[] children = GetComponentsInChildren<NetPhysicsEntity>(true);
+            for (int i = 0; i < children.Length; i++)
+            {
+                NetPhysicsEntity entity = children[i];
+                if (entity != null && entity.ResolveWorld() == this)
+                    RegisterEntity(entity);
+            }
             EnsureEntityIds();
 
             ClaimAuthorityIfMaster();
@@ -235,11 +252,7 @@ namespace UdonSharp.CE.NetPhysics
             // correction they were still easing in describes the previous owner's simulation, and
             // the next broadcast would otherwise ship it: an entity records the pose it is being
             // corrected toward, not the one its Rigidbody is at.
-            for (int i = 0; i < _entityCount; i++)
-            {
-                if (_entities[i] != null)
-                    _entities[i].ClearCorrection();
-            }
+            _ResetPrediction();
         }
 
         public override void OnPlayerLeft(VRCPlayerApi player)
@@ -247,9 +260,43 @@ namespace UdonSharp.CE.NetPhysics
             // The input tables keep a departed player's slot until told otherwise, and a full table
             // turns new drivers away rather than evict anybody. See InputBuffer.
             if (player == null) return;
-            int playerId = player.playerId;
+            ClearPlayerInput(player.playerId);
+        }
+
+        public void ClearPlayerInput(int playerId)
+        {
             if (_inputBuffer != null) _inputBuffer.RemovePlayer(playerId);
             if (_inputPredictor != null) _inputPredictor.RemovePlayer(playerId);
+        }
+
+        /// <summary>Locks input while game code positions bodies, without stopping state broadcasts.</summary>
+        public void SetControlsLocked(bool locked)
+        {
+            if (_controlsLocked == locked)
+                return;
+            _controlsLocked = locked;
+            _ResetPrediction();
+        }
+
+        /// <summary>Discards data from before a teleport, a phase change or a clock reanchor.</summary>
+        public void _ResetPrediction()
+        {
+            _firstInputFrame = _currentFrame;
+            _firstStateFrame = _currentFrame;
+            if (_history != null) _history.Clear();
+            if (_inputBuffer != null) _inputBuffer.Clear();
+            if (_inputPredictor != null) _inputPredictor.Clear();
+
+            for (int i = 0; i < _entityCount; i++)
+            {
+                NetPhysicsEntity entity = _entities[i];
+                if (entity == null)
+                    continue;
+                entity.ClearCorrection();
+                EntityType type = entity.EntityType;
+                if (type == EntityType.LocalVehicle || type == EntityType.OtherVehicle)
+                    ((NetVehicle)entity).ClearControlState(false);
+            }
         }
 
         public override void OnPostSerialization(SerializationResult result)
@@ -274,13 +321,17 @@ namespace UdonSharp.CE.NetPhysics
         /// </summary>
         private int GetServerFrame()
         {
-            int tickRate = Mathf.Max(1, TickRate);
-            int milliseconds = Networking.GetServerTimeInMilliseconds();
+            return ServerFrameFromMilliseconds(Networking.GetServerTimeInMilliseconds(), TickRate);
+        }
 
-            // Split rather than multiplying the whole millisecond count: milliseconds alone already
-            // reaches two billion, so scaling it by the tick rate in one step overflows an int and
-            // hands every client a different frame number for the same instant.
-            return milliseconds / 1000 * tickRate + milliseconds % 1000 * tickRate / 1000;
+        private static int ServerFrameFromMilliseconds(int milliseconds, int tickRate)
+        {
+            // The SDK exposes its wrapping millisecond counter as a signed int. Keep the whole
+            // unsigned interval contiguous, then let the existing resync handle the rollover to zero.
+            long elapsed = milliseconds;
+            if (elapsed < 0L)
+                elapsed += 4294967296L;
+            return (int)(elapsed * Mathf.Clamp(tickRate, 1, MaximumTickRate) / 1000L);
         }
 
         /// <summary>
@@ -291,8 +342,11 @@ namespace UdonSharp.CE.NetPhysics
         {
             if (entity == null)
                 return;
-
-            bool pinned = entity.HasExplicitEntityId;
+            if (entity.EntityId > NetPhysicsEntity.MaxEntityId)
+            {
+                Debug.LogError("[CE.NetPhysics] Entity ID exceeds the packet range: " + entity.name);
+                return;
+            }
 
             for (int i = 0; i < _entityCount; i++)
             {
@@ -303,8 +357,11 @@ namespace UdonSharp.CE.NetPhysics
                     return;
 
                 // Two entities pinned to one id cannot both be addressed; the second is left out.
-                if (pinned && registered.HasExplicitEntityId && registered.EntityId == entity.EntityId)
+                if (entity.EntityId >= 0 && registered.EntityId == entity.EntityId)
+                {
+                    Debug.LogError("[CE.NetPhysics] Duplicate entity ID " + entity.EntityId + " on " + entity.name);
                     return;
+                }
             }
 
             EnsureEntityCapacity(_entityCount + 1);
@@ -338,16 +395,13 @@ namespace UdonSharp.CE.NetPhysics
                 _sendDebt[_entityCount - 1] = 0f;
                 _entityCount--;
 
-                // The automatic ids are a function of who is registered, so they are worked out again
-                // without this entity: a client that joins after it left never saw it at all.
                 _entityIdsDirty = true;
                 return;
             }
         }
 
         /// <summary>
-        /// Numbers every entity whose id is not pinned, if anything has registered or left since the
-        /// last time. See NetPhysicsEntity's _entityId for the rule.
+        /// Assigns IDs to new entities in hierarchy order. Existing IDs and history remain usable.
         /// </summary>
         private void EnsureEntityIds()
         {
@@ -368,7 +422,7 @@ namespace UdonSharp.CE.NetPhysics
                 if (entity == null)
                     continue;
 
-                if (entity.HasExplicitEntityId)
+                if (entity.EntityId >= 0)
                 {
                     pinnedIds[pinnedCount] = entity.EntityId;
                     pinnedCount++;
@@ -388,29 +442,24 @@ namespace UdonSharp.CE.NetPhysics
                 automaticCount++;
             }
 
-            bool renumbered = false;
-            int next = 0;
+            int next = _nextAutomaticId;
             for (int k = 0; k < automaticCount; k++)
             {
                 while (ContainsId(pinnedIds, pinnedCount, next))
                     next++;
-
-                NetPhysicsEntity entity = automatic[k];
-                if (entity.EntityId != next)
+                if (next > NetPhysicsEntity.MaxEntityId)
                 {
-                    entity.SetEntityIdInternal(next);
-                    renumbered = true;
+                    Debug.LogError("[CE.NetPhysics] No more automatic entity IDs are available.");
+                    break;
                 }
 
+                NetPhysicsEntity entity = automatic[k];
+                entity.SetEntityIdInternal(next);
                 next++;
             }
 
+            _nextAutomaticId = next;
             SortEntitiesById();
-
-            // Recorded frames name entities by id, so once an id has moved they describe the wrong
-            // bodies. Any packet in flight is measured against an empty history instead.
-            if (renumbered && _history != null)
-                _history.Clear();
         }
 
         /// <summary>
@@ -551,7 +600,9 @@ namespace UdonSharp.CE.NetPhysics
         public void Simulate()
         {
             if (_clock == null)
-                _clock = new PhysicsClock(TickRate);
+                _clock = new PhysicsClock(EffectiveTickRate);
+            else if (_clock.TickRate != EffectiveTickRate)
+                _clock.SetTickRate(EffectiveTickRate);
 
             // The frame counter used to be a purely local accumulator, so every client numbered the
             // same moment differently. Rollback then found every incoming packet outside its 128-entry
@@ -567,16 +618,17 @@ namespace UdonSharp.CE.NetPhysics
                 // with it: the ring buffer indexes by frame number, so keeping it would leave it
                 // claiming to hold frames it never recorded.
                 _currentFrame = serverFrame;
-                _history.Clear();
+                _ResetPrediction();
                 _clock.Reset();
                 return;
             }
 
-            int ticks = _clock.ConsumeTicks(Time.fixedDeltaTime, MaxTicksPerFrame);
+            int tickCap = EffectiveTickCap;
+            int ticks = _clock.ConsumeTicks(Time.fixedDeltaTime, tickCap);
 
             // Converge on the shared clock a tick at a time rather than jumping, so frame numbers stay
             // contiguous and history stays usable.
-            if (drift > 0 && ticks < MaxTicksPerFrame)
+            if (drift > 0 && ticks < tickCap)
                 ticks++;
             else if (drift < 0 && ticks > 0)
                 ticks--;
@@ -608,7 +660,7 @@ namespace UdonSharp.CE.NetPhysics
             // Apply per-entity simulation for this tick.
             for (int i = 0; i < _entityCount; i++)
             {
-                if (_entities[i] == null)
+                if (_controlsLocked || _entities[i] == null)
                     continue;
 
                 // Check entity type first - the 'as' cast doesn't perform runtime type checking in Udon
@@ -658,6 +710,8 @@ namespace UdonSharp.CE.NetPhysics
         /// </summary>
         private InputFrame GetLocalInput()
         {
+            if (_controlsLocked)
+                return InputFrame.Empty;
             VRCPlayerApi local = Networking.LocalPlayer;
             if (local == null || !local.IsValid())
                 return InputFrame.Empty;
@@ -678,7 +732,7 @@ namespace UdonSharp.CE.NetPhysics
                     continue;
 
                 InputRecorder recorder = vehicle.Recorder;
-                if (recorder == null)
+                if (recorder == null || !recorder.InputEnabled)
                     continue;
 
                 InputFrame frame = recorder.CurrentInput;
@@ -691,18 +745,22 @@ namespace UdonSharp.CE.NetPhysics
         // Network entry points (wired up in later phases).
         public void ReceiveInput(int playerId, byte[] data)
         {
-            if (data == null || data.Length < 1)
+            if (_controlsLocked || playerId < 0 || data == null || data.Length < 1)
                 return;
 
             int frameCount = data[0];
+            if (data.Length != 1 + frameCount * InputFrame.NetworkSizeBytes)
+                return;
             int offset = 1;
+            int maxAge = _inputBuffer != null ? Mathf.Max(1, _inputBuffer.MaxInputAgeFrames) : 36;
+            int maxLead = Mathf.Max(1, ClockResyncThresholdFrames);
 
             for (int i = 0; i < frameCount; i++)
             {
-                if (offset + InputFrame.NetworkSizeBytes > data.Length)
-                    break;
-
                 InputFrame input = InputFrame.ReadNetworkBytes(data, ref offset);
+                long age = (long)_currentFrame - input.FrameNumber;
+                if (input.FrameNumber < _firstInputFrame || age > maxAge || age < -maxLead)
+                    continue;
 
                 // Track last-known input on all clients for remote prediction.
                 if (_inputPredictor != null)
@@ -724,7 +782,7 @@ namespace UdonSharp.CE.NetPhysics
             if (!_receivedSnapshot.Deserialize(data, _stateCompressor))
                 return;
 
-            if (_receivedSnapshot.EntityCount <= 0)
+            if (_receivedSnapshot.EntityCount <= 0 || _receivedSnapshot.Frame < _firstStateFrame)
                 return;
 
             // Only non-authority clients reconcile; the owner is authoritative.
@@ -736,7 +794,7 @@ namespace UdonSharp.CE.NetPhysics
                 VRCPlayerApi local = Networking.LocalPlayer;
                 int localPlayerId = local != null && local.IsValid() ? local.playerId : -1;
 
-                _rollbackManager.Reconcile(_receivedSnapshot.Frame, _receivedSnapshot, _entities, _entityCount, _currentFrame, TickRate, localPlayerId);
+                _rollbackManager.Reconcile(_receivedSnapshot.Frame, _receivedSnapshot, _entities, _entityCount, _currentFrame, EffectiveTickRate, localPlayerId);
             }
         }
 
@@ -824,6 +882,8 @@ namespace UdonSharp.CE.NetPhysics
         /// </summary>
         public void ApplyVehicleForces()
         {
+            if (_controlsLocked)
+                return;
             for (int i = 0; i < _entityCount; i++)
             {
                 NetPhysicsEntity entity = _entities[i];

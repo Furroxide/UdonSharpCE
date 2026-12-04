@@ -31,6 +31,9 @@ namespace UdonSharp.CE.NetPhysics
         /// </remarks>
         public float HoldSeconds = 0.15f;
 
+        /// <summary>Time without a newer sample after which prediction returns neutral input.</summary>
+        public float MaxInputSilenceSeconds = 0.6f;
+
         /// <summary>
         /// How many of the sender's observed packet intervals to hold for, when that is longer than
         /// <see cref="HoldSeconds"/>. A sender throttled to a few packets a second leaves gaps longer
@@ -69,8 +72,10 @@ namespace UdonSharp.CE.NetPhysics
 
         public void UpdateLastKnown(int playerId, InputFrame input, float time)
         {
+            if (input == null)
+                return;
             int slot = ClaimSlot(playerId);
-            if (slot < 0)
+            if (slot < 0 || (_hasInput[slot] && input.FrameNumber < _lastInputs[slot].FrameNumber))
                 return;
 
             // Every frame of one packet is reported with the same time, so only a later time marks
@@ -96,13 +101,13 @@ namespace UdonSharp.CE.NetPhysics
                 return HoldSeconds;
 
             float byInterval = _packetIntervals[slot] * HoldPacketIntervals;
-            return byInterval > HoldSeconds ? byInterval : HoldSeconds;
+            return Mathf.Min(Mathf.Max(HoldSeconds, byInterval), MaxInputSilenceSeconds);
         }
 
         public InputFrame Predict(int playerId, int frameNumber, float time)
         {
             int slot = FindSlot(playerId);
-            if (slot < 0 || !_hasInput[slot])
+            if (slot < 0 || !_hasInput[slot] || time - _lastInputTimes[slot] > MaxInputSilenceSeconds)
                 return InputFrame.Empty;
 
             InputFrame input = _predictedInputs[slot];
@@ -173,6 +178,17 @@ namespace UdonSharp.CE.NetPhysics
         {
             int slot = FindSlot(playerId);
             if (slot < 0) return;
+            ClearSlot(slot);
+        }
+
+        public void Clear()
+        {
+            for (int i = 0; i < _slotPlayerIds.Length; i++)
+                ClearSlot(i);
+        }
+
+        private void ClearSlot(int slot)
+        {
             _slotPlayerIds[slot] = -1;
             _lastInputs[slot].CopyFrom(null);
             _predictedInputs[slot].CopyFrom(null);

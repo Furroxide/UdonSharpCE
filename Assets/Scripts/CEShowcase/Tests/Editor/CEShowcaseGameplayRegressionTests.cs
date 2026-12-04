@@ -429,6 +429,61 @@ namespace CEShowcase.Tests.Editor
             Assert.That(InvokePrivate(spawner, "FindSlotWaitingForVehicle", 6), Is.EqualTo(-1));
         }
 
+        [Test]
+        public void Spawner_LeavingAndRejoining_PreservesTheWaitingOrderAndVehicleAssignments()
+        {
+            Component spawner = CreateRocketLeague("PlayerSpawner");
+            int[] vehicles = GetField<int[]>(spawner, "_playerVehicleIndices");
+            int[] teams = GetField<int[]>(spawner, "_playerTeams");
+
+            InvokePrivate(spawner, "AllocateSlot", 8);
+            int drivingSlot = (int)InvokePrivate(spawner, "AllocateSlot", 17);
+            vehicles[drivingSlot] = 2;
+            teams[drivingSlot] = 1;
+            InvokePrivate(spawner, "AllocateSlot", 21);
+            InvokePrivate(spawner, "LeaveArena", 8);
+            InvokePrivate(spawner, "AllocateSlot", 8);
+
+            int next = (int)InvokePrivate(spawner, "FindSlotWaitingForVehicle", 0);
+            Assert.That(GetField<int[]>(spawner, "_slotPlayerIds")[next], Is.EqualTo(21));
+            int movedDriver = (int)InvokePrivate(spawner, "FindSlot", 17);
+            Assert.That(vehicles[movedDriver], Is.EqualTo(2));
+            Assert.That(teams[movedDriver], Is.EqualTo(1));
+        }
+
+        [Test]
+        public void Spawner_UsesConfiguredSpawnsWhenSomeEntriesAreEmpty()
+        {
+            Component spawner = CreateRocketLeague("PlayerSpawner");
+            Transform spawn = CreateObject("BlueSpawn").transform;
+            NetVehicle car = CreatePoolCar("Car", Vector3.zero);
+            SetField(spawner, "BlueSpawnPoints", new[] { null, spawn });
+            SetField(spawner, "VehiclePool", new[] { car });
+
+            Assert.That(InvokePrivate(spawner, "GetSpawnPointForTeam", 0, 0), Is.SameAs(spawn));
+            Assert.That(InvokePrivate(spawner, "FindClearSpawnIndex", 0, car), Is.EqualTo(0));
+            var offset = (Vector3)InvokePrivate(spawner, "GetSpawnLaneOffset", 0, 1);
+            Assert.That(offset, Is.EqualTo(spawn.right * GetField<float>(spawner, "SpawnLaneSpacing")));
+        }
+
+        [Test]
+        public void Spawner_ManualTeamChoice_CountsOnlyDrivers()
+        {
+            Component spawner = CreateRocketLeague("PlayerSpawner");
+            int waitingSlot = (int)InvokePrivate(spawner, "AllocateSlot", 31);
+            InvokePrivate(spawner, "SetTeamForSlot", waitingSlot, 1);
+            Assert.That(GetField<int>(spawner, "_orangePlayerCount"), Is.Zero);
+
+            int nextDriver = (int)InvokePrivate(spawner, "AllocateSlot", 43);
+            InvokePrivate(spawner, "SetTeamForSlot", nextDriver, 1);
+            InvokePrivate(spawner, "AssignTeamToSlot", nextDriver);
+            GetField<int[]>(spawner, "_playerVehicleIndices")[nextDriver] = 0;
+            Assert.That(GetField<int>(spawner, "_orangePlayerCount"), Is.EqualTo(1));
+
+            InvokePrivate(spawner, "LeaveArena", 31);
+            Assert.That(GetField<int>(spawner, "_orangePlayerCount"), Is.EqualTo(1));
+        }
+
         /// <summary>
         /// The recorder on a car reads VRChat's ordinary movement callbacks wherever the player is standing,
         /// so a driver who could drive from the hub steered the car by walking to a station, and every
@@ -472,7 +527,7 @@ namespace CEShowcase.Tests.Editor
 
             List<string> onJoin = InvokedNames(ParseMethod(spawnerPath, "OnPlayerJoined"));
             foreach (string handout in new[]
-                     { "AllocateSlot", "JoinArena", "GiveVehicleToSlot", "AssignVehicleToPlayer", "FindAvailableVehicle" })
+                     { "AllocateSlot", "JoinArena", "GiveVehicleToSlot", "HandVehicleToWaitingPlayer", "FillVacantVehicles" })
             {
                 Assert.That(onJoin, Does.Not.Contain(handout), "Joining the instance must not reach " + handout + ".");
             }
@@ -706,8 +761,7 @@ namespace CEShowcase.Tests.Editor
             Assert.That(winner.text, Does.Contain("BLUE"));
 
             // The owner resetting for a rematch: no deserialization ever arrives on this client.
-            SetField(manager, "_state", StateValue("Lobby"));
-            InvokePrivate(manager, "RequestMatchSerialization");
+            InvokePrivate(manager, "ReturnToLobby", 0d);
 
             Assert.That(gameOver.activeSelf, Is.False,
                 "The owner's own write has to redraw its HUD, or Game Over stays up through the next match.");
@@ -736,31 +790,89 @@ namespace CEShowcase.Tests.Editor
             Assert.That(overtime.activeSelf, Is.True);
         }
 
-        /// <summary>
-        /// The goal handler read _lastScoringTeam, which travels in the serialization -- and that is not
-        /// ordered against the goal event, so a client that heard the event first celebrated whoever
-        /// scored the goal before. The team rides on the event.
-        /// </summary>
         [Test]
-        public void GoalEvent_CelebratesTheTeamItCarries_NotTheLastSyncedOne()
+        public void Match_KickoffGoalOvertimeFinalAndRematchUseTheSamePhaseState()
+        {
+            Component manager = CreateRocketLeague("RocketLeagueManager");
+            var world = Create<NetPhysicsWorld>("Match physics");
+            var ball = Create<NetBall>("Match ball");
+            Rigidbody body = ball.gameObject.AddComponent<Rigidbody>();
+            Transform center = CreateObject("Center spot").transform;
+            center.position = new Vector3(3f, 4f, 5f);
+            SetField(manager, "Ball", ball);
+            SetField(manager, "BallSpawnPoint", center);
+            SetField(manager, "PhysicsWorld", world);
+            SetField(manager, "MatchDuration", 20f);
+            SetField(manager, "GoalCelebrationDuration", 2f);
+
+            InvokePrivate(manager, "BeginMatch", 100d);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("Countdown")));
+            Assert.That(world.ControlsLocked && body.isKinematic, Is.True);
+            Assert.That(ball.Position, Is.EqualTo(center.position));
+
+            InvokePrivate(manager, "AdvanceMatch", 103d);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("Playing")));
+            Assert.That(world.ControlsLocked || body.isKinematic, Is.False);
+            InvokePrivate(manager, "ApplyGoalScore", 1, 106d);
+            InvokePrivate(manager, "ApplyGoalScore", 1, 106d);
+            Assert.That(GetField<int>(manager, "_blueScore"), Is.EqualTo(1));
+            Assert.That(GetField<float>(manager, "_matchTimeRemaining"), Is.EqualTo(17f));
+            Assert.That(world.ControlsLocked && body.isKinematic, Is.True);
+
+            InvokePrivate(manager, "AdvanceMatch", 108d);
+            InvokePrivate(manager, "AdvanceMatch", 111d);
+            InvokePrivate(manager, "ApplyGoalScore", 0, 112d);
+            InvokePrivate(manager, "AdvanceMatch", 114d);
+            InvokePrivate(manager, "AdvanceMatch", 117d);
+            InvokePrivate(manager, "AdvanceMatch", 133d);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("Countdown")));
+            InvokePrivate(manager, "AdvanceMatch", 136d);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("Overtime")));
+
+            InvokePrivate(manager, "ApplyGoalScore", 0, 138d);
+            InvokePrivate(manager, "AdvanceMatch", 140d);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("GameOver")));
+            Assert.That(GetField<int>(manager, "_orangeScore"), Is.EqualTo(2));
+
+            SetField(manager, "_playRequested", true);
+            InvokePrivate(manager, "AdvanceMatch", 141d);
+            Assert.That(GetField<int>(manager, "_blueScore"), Is.Zero);
+            Assert.That(GetField<int>(manager, "_orangeScore"), Is.Zero);
+            Assert.That(GetField<int>(manager, "_state"), Is.EqualTo(StateValue("Countdown")));
+        }
+
+        [Test]
+        public void GoalCrossing_RequiresTheWholeBallAndAnInwardPathThroughTheMouth()
+        {
+            Component goal = CreateRocketLeague("ArenaGoal");
+            BoxCollider aperture = goal.gameObject.AddComponent<BoxCollider>();
+            aperture.size = new Vector3(14f, 6f, 4f);
+            SetField(goal, "Team", 1);
+            Vector3 start = new Vector3(0, -1.5f, -3f);
+
+            Assert.That(InvokePrivate(goal, "CrossesGoal", start, new Vector3(0, -1.5f, -1f), 1.25f), Is.False);
+            Assert.That(InvokePrivate(goal, "CrossesGoal", start, new Vector3(0, -1.5f, 3f), 1.25f), Is.True);
+            Assert.That(InvokePrivate(goal, "CrossesGoal", start + Vector3.right * 6f, new Vector3(6f, -1.5f, 3f), 1.25f), Is.False);
+            Assert.That(InvokePrivate(goal, "CrossesGoal", new Vector3(0, -1.5f, 3f), start, 1.25f), Is.False);
+        }
+
+        [Test]
+        public void GoalHud_UsesTheSameStateForLateJoinAndLiveDelivery()
         {
             Component manager = CreateRocketLeague("RocketLeagueManager");
             Component hud = CreateRocketLeague("RocketLeagueHUD");
             Panel(hud, "GoalScoredPanel");
-            TMPro.TextMeshProUGUI scorer = Text(hud, "GoalScorerText");
+            var scorer = Text(hud, "GoalScorerText");
             SetField(manager, "HUD", hud);
-
-            // Stale: the previous goal went in the blue goal, i.e. orange scored it.
+            SetField(manager, "_state", StateValue("GoalScored"));
+            SetField(manager, "_phaseEnd", double.MaxValue);
+            SetField(manager, "_lastScoringTeam", 1);
+            InvokePrivate(manager, "OnDeserialization");
+            Assert.That(scorer.text, Is.EqualTo("BLUE SCORES"));
             SetField(manager, "_lastScoringTeam", 0);
-
-            MethodInfo goal = manager.GetType().GetMethod(
-                "OnGoalScoredRemote", BindingFlags.Instance | BindingFlags.Public, null, new[] { typeof(int) }, null);
-            Assert.That(goal, Is.Not.Null, "The scoring team has to travel as the event's parameter.");
-            Assert.That(goal.GetCustomAttribute<NetworkCallableAttribute>(), Is.Not.Null);
-
-            goal.Invoke(manager, new object[] { 1 }); // the orange goal: blue scored
-
-            Assert.That(scorer.text, Is.EqualTo("BLUE TEAM"));
+            SetField(manager, "_phaseVersion", 1);
+            InvokePrivate(manager, "OnDeserialization");
+            Assert.That(scorer.text, Is.EqualTo("ORANGE SCORES"));
         }
 
         /// <summary>
@@ -777,6 +889,8 @@ namespace CEShowcase.Tests.Editor
             slots[0] = 3;
             slots[4] = 8;
             SetField(spawner, "_slotPlayerIds", slots);
+            SetField(spawner, "_bluePlayerCount", 1);
+            SetField(spawner, "_orangePlayerCount", 1);
 
             Component hud = CreateRocketLeague("RocketLeagueHUD");
             SetField(hud, "Manager", manager);
@@ -785,7 +899,7 @@ namespace CEShowcase.Tests.Editor
 
             InvokePrivate(hud, "UpdateLobbyUI");
 
-            Assert.That(count.text, Is.EqualTo("Players in the arena: 2"));
+            Assert.That(count.text, Is.EqualTo("2 DRIVERS READY"));
         }
 
         /// <summary>
@@ -1140,7 +1254,7 @@ namespace CEShowcase.Tests.Editor
 
             foreach (string field in new[]
                      {
-                         "BlueScoreText", "OrangeScoreText", "TimerText", "LocalStatusText", "GoalScoredPanel",
+                         "BlueScoreText", "OrangeScoreText", "TimerText", "PhaseText", "LocalStatusText", "GoalScoredPanel",
                          "GoalScoredText", "GoalScorerText", "CountdownPanel", "CountdownText", "GameOverPanel",
                          "WinnerText", "OvertimePanel", "LobbyPanel", "PlayerCountText",
                      })
@@ -1174,6 +1288,7 @@ namespace CEShowcase.Tests.Editor
             Assert.That(pool, Is.Not.Null);
             Assert.That(pool.Length, Is.GreaterThanOrEqualTo(4), "Two a side needs four cars.");
             Assert.That(pool.Distinct().Count(), Is.EqualTo(pool.Length), "A car is listed twice.");
+            Assert.That(pool.Select(car => car.EntityId).Distinct().Count(), Is.EqualTo(pool.Length));
 
             Bounds floor = ArenaFloor(spawner);
             for (int i = 0; i < pool.Length; i++)
@@ -1181,6 +1296,10 @@ namespace CEShowcase.Tests.Editor
                 NetVehicle car = pool[i];
                 Assert.That(car != null, Is.True, $"Pool entry {i} is empty.");
                 Assert.That(car.World == world, Is.True, $"{car.name} is not in the arena's physics world.");
+                Assert.That(car.GetComponents(CEShowcaseGameplayRegressionTests.RocketLeagueType("ArenaCarPresentation")).Length,
+                    Is.EqualTo(1), $"{car.name} should inherit one presentation from the vehicle prefab.");
+                Assert.That(car.GetComponentsInChildren<Transform>(true).Count(node => node.name == "Prototype Body"),
+                    Is.EqualTo(1), $"{car.name} should have one body mesh hierarchy.");
 
                 InputRecorder recorder = car.GetComponent<InputRecorder>();
                 Assert.That(recorder != null && recorder.World == world, Is.True,

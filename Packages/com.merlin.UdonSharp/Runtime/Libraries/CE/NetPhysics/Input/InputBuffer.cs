@@ -31,6 +31,8 @@ namespace UdonSharp.CE.NetPhysics
         public int TargetBufferSize = 3;
         public int MinBufferSize = 1;
         public int MaxBufferSize = 8;
+        [Tooltip("Maximum age in simulation ticks before held input is replaced with neutral input.")]
+        public int MaxInputAgeFrames = 36;
         public ThrottleMode Mode = ThrottleMode.Downstream;
 
         private readonly int _maxPlayers;
@@ -128,6 +130,16 @@ namespace UdonSharp.CE.NetPhysics
             var buffer = _playerBuffers[slot];
             int count = _counts[slot];
 
+            // Redundant packets repeat recent frames. Replace duplicates before deciding to evict.
+            for (int i = 0; i < count; i++)
+            {
+                if (buffer[i].FrameNumber == input.FrameNumber)
+                {
+                    buffer[i].CopyFrom(input);
+                    return;
+                }
+            }
+
             // Drop if full and too old to be useful.
             if (count >= _capacity)
             {
@@ -149,15 +161,6 @@ namespace UdonSharp.CE.NetPhysics
             for (int i = 0; i < count; i++)
             {
                 int existingFrame = buffer[i].FrameNumber;
-
-                // Replace if duplicate frame.
-                if (existingFrame == input.FrameNumber)
-                {
-                    buffer[i].CopyFrom(input);
-                    _counts[slot] = count;
-                    UpdateThrottleHint(slot);
-                    return;
-                }
 
                 if (existingFrame > input.FrameNumber)
                 {
@@ -229,13 +232,19 @@ namespace UdonSharp.CE.NetPhysics
             if (slot < 0)
                 return InputFrame.Empty;
 
+            int maxAge = Mathf.Max(1, MaxInputAgeFrames);
+            while (_counts[slot] > 0 && currentFrame - _playerBuffers[slot][0].FrameNumber > maxAge)
+                DequeueSlot(slot);
+
+            if (_counts[slot] == 0 && (_lastConsumedFrame[slot] == int.MinValue || currentFrame - _lastConsumedFrame[slot] > maxAge))
+            {
+                _hasInputLag[slot] = false;
+                _lastConsumedInput[slot].CopyFrom(null);
+                return InputFrame.Empty;
+            }
+
             InputFrame applied = SelectInput(slot);
-
-            // Nothing has ever arrived for this player while the cursor is still at its initial value,
-            // and the frame in hand is then a blank with no stamp to measure against.
-            if (_counts[slot] > 0 || _lastConsumedFrame[slot] != int.MinValue)
-                TrackInputLag(slot, applied.FrameNumber, currentFrame);
-
+            TrackInputLag(slot, applied.FrameNumber, currentFrame);
             return applied;
         }
 
@@ -255,9 +264,15 @@ namespace UdonSharp.CE.NetPhysics
             if (hint < 0)
                 return _playerBuffers[slot][0];
 
-            // Buffer high: consume one extra if we can.
+            // Catch up during steady input so a press or release still occupies its own tick.
             if (hint > 0 && count > 1)
-                DequeueSlot(slot);
+            {
+                InputFrame first = _playerBuffers[slot][0];
+                InputFrame second = _playerBuffers[slot][1];
+                int changed = first.Buttons ^ second.Buttons;
+                if ((changed & (InputFrame.BUTTON_JUMP | InputFrame.BUTTON_DODGE)) == 0)
+                    DequeueSlot(slot);
+            }
 
             return DequeueSlot(slot);
         }
@@ -368,6 +383,17 @@ namespace UdonSharp.CE.NetPhysics
         {
             int slot = FindSlot(playerId);
             if (slot < 0) return;
+            ClearSlot(slot);
+        }
+
+        public void Clear()
+        {
+            for (int i = 0; i < _maxPlayers; i++)
+                ClearSlot(i);
+        }
+
+        private void ClearSlot(int slot)
+        {
             _slotPlayerIds[slot] = -1;
             _counts[slot] = 0;
             _lastConsumedFrame[slot] = int.MinValue;

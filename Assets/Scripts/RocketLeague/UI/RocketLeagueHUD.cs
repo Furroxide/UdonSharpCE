@@ -8,101 +8,57 @@ using VRC.SDKBase;
 
 namespace RocketLeague
 {
-    /// <summary>
-    /// Main HUD controller for the Rocket League game: the arena scoreboard (scores, timer and the match
-    /// overlays), the boost gauge over the local player's car, and the local player's status line.
-    ///
-    /// Everything here is world-space -- VRChat draws nothing over a player's own view -- and every
-    /// reference is optional, so a scene can wire as much or as little of it as it likes.
-    /// </summary>
     [PublicAPI]
     [UdonBehaviourSyncMode(BehaviourSyncMode.None)]
     public class RocketLeagueHUD : UdonSharpBehaviour
     {
-        [Header("References")]
         public RocketLeagueManager Manager;
         public PlayerSpawner Spawner;
-
-        [Header("Score Display")]
+        public Transform Scoreboard;
         public TextMeshProUGUI BlueScoreText;
         public TextMeshProUGUI OrangeScoreText;
         public TextMeshProUGUI TimerText;
+        public TextMeshProUGUI PhaseText;
+        public TextMeshProUGUI LocalStatusText;
 
-        [Header("Scoreboard")]
-        [Tooltip("Optional. Turned about the vertical axis to face the local player, so one board reads from " +
-                 "anywhere in the arena.")]
-        public Transform Scoreboard;
-
-        [Header("Boost Meter")]
+        public Transform BoostGauge;
+        public float BoostGaugeHeight = 2.2f;
         public Slider BoostMeter;
         public Image BoostFill;
         public TextMeshProUGUI BoostText;
-        public Color BoostFullColor = new Color(1f, 0.8f, 0f);
-        public Color BoostLowColor = new Color(0.3f, 0.3f, 0.3f);
+        public Color BoostFullColor = new Color(1f, .8f, .25f);
+        public Color BoostLowColor = new Color(.3f, .38f, .43f);
 
-        [Tooltip("Optional. Rides above the local player's own car, turned to face them, and hides while they " +
-                 "have no car. Each client places its own, so nobody sees anybody else's.")]
-        public Transform BoostGauge;
-
-        [Tooltip("Height of the boost gauge above the car, in metres.")]
-        public float BoostGaugeHeight = 2.2f;
-
-        [Header("Local Player")]
-        [Tooltip("Optional. Tells the local player which team they drive for, or that they are waiting for a car.")]
-        public TextMeshProUGUI LocalStatusText;
-
-        [Header("Goal Scored Overlay")]
         public GameObject GoalScoredPanel;
         public TextMeshProUGUI GoalScoredText;
         public TextMeshProUGUI GoalScorerText;
         public float GoalDisplayDuration = 3f;
-
-        [Header("Countdown Overlay")]
         public GameObject CountdownPanel;
         public TextMeshProUGUI CountdownText;
-
-        [Header("Game Over Overlay")]
         public GameObject GameOverPanel;
         public TextMeshProUGUI WinnerText;
-
-        [Header("Overtime Overlay")]
         public GameObject OvertimePanel;
-
-        [Header("Lobby UI")]
         public GameObject LobbyPanel;
         public Button StartMatchButton;
         public TextMeshProUGUI PlayerCountText;
-
-        [Header("Team Colors")]
-        public Color BlueTeamColor = new Color(0.2f, 0.4f, 1f);
-        public Color OrangeTeamColor = new Color(1f, 0.5f, 0.1f);
-
-        // Local status codes, and the "nothing shown yet" marker for the caches below.
-        private const int StatusNotSeated = -2;
-        private const int StatusWaitingForCar = -1;
-        private const int NothingShown = -99;
+        public Color BlueTeamColor = new Color(.27f, .8f, 1f);
+        public Color OrangeTeamColor = new Color(1f, .59f, .29f);
 
         private NetVehicle _localVehicle;
         private float _goalDisplayTimer;
         private float _countdownTimer;
         private bool _showingCountdown;
-
-        // What the per-frame readouts last wrote. A TextMeshPro text assignment rebuilds the mesh and the
-        // string formatting allocates, so a value that has not changed is not written again.
-        private int _shownBoostPercent = NothingShown;
-        private int _shownPlayerCount = NothingShown;
-        private int _shownLocalStatus = NothingShown;
+        private bool _showingGo;
+        private int _shownCountdown = -1;
+        private int _shownBoostPercent = -1;
+        private int _shownPlayerCount = -1;
+        private int _shownLocalStatus = -99;
+        private int _shownClock = -1;
+        private bool _shownOvertime;
 
         private void Start()
         {
             HideAllOverlays();
-
-            if (LobbyPanel != null)
-                LobbyPanel.SetActive(true);
-
-            // Start order between this and the manager is undefined. If the manager went first it has
-            // already drawn the match state, and the blanket hide above has just wiped it -- which for a
-            // player joining mid-overtime or at Game Over would stay wiped until the state next changed.
             if (Manager != null)
                 Manager.RefreshHud();
         }
@@ -111,10 +67,6 @@ namespace RocketLeague
         {
             VRCPlayerApi local = Networking.LocalPlayer;
             bool hasLocal = local != null && local.IsValid();
-
-            // Looked up every frame rather than cached. A car goes back to the pool when its driver
-            // leaves the arena and can be driven by somebody else a moment later; a cached reference went
-            // on showing that car's boost, and would have carried the gauge along after it.
             _localVehicle = hasLocal && Spawner != null ? Spawner.GetPlayerVehicle(local) : null;
 
             UpdateBoostMeter();
@@ -124,114 +76,79 @@ namespace RocketLeague
             UpdateCountdown();
             UpdateGoalDisplay();
             UpdateLobbyUI();
+            if (Manager != null)
+                UpdateTimer(Manager.MatchTimeRemaining);
         }
 
         private void UpdateBoostMeter()
         {
-            if (_localVehicle == null)
-            {
-                if (BoostMeter != null)
-                    BoostMeter.value = 0f;
+            float boost = _localVehicle != null ? _localVehicle.BoostAmount : 0f;
+            int percent = Mathf.RoundToInt(boost * 100f);
+            if (percent == _shownBoostPercent)
                 return;
-            }
-
-            float boostAmount = _localVehicle.BoostAmount;
-
-            if (BoostMeter != null)
-                BoostMeter.value = boostAmount;
-
-            if (BoostFill != null)
-                BoostFill.color = Color.Lerp(BoostLowColor, BoostFullColor, boostAmount);
-
-            if (BoostText != null)
-            {
-                int percent = Mathf.RoundToInt(boostAmount * 100f);
-                if (percent != _shownBoostPercent)
-                {
-                    _shownBoostPercent = percent;
-                    BoostText.text = percent.ToString();
-                }
-            }
+            _shownBoostPercent = percent;
+            if (BoostMeter != null) BoostMeter.value = percent / 100f;
+            if (BoostFill != null) BoostFill.color = Color.Lerp(BoostLowColor, BoostFullColor, boost);
+            if (BoostText != null) BoostText.text = percent.ToString();
         }
 
-        /// <summary>
-        /// Keeps the boost gauge over the local player's car, turned towards their eyes. The player drives
-        /// the car from wherever they stand, so the gauge goes where they are already looking.
-        /// </summary>
         private void UpdateBoostGauge(VRCPlayerApi local)
         {
             if (BoostGauge == null)
                 return;
-
-            bool show = _localVehicle != null;
-            GameObject gaugeObject = BoostGauge.gameObject;
-            if (gaugeObject.activeSelf != show)
-                gaugeObject.SetActive(show);
-
+            bool show = _localVehicle != null && local != null && Spawner.LocalPlayerInArena;
+            if (BoostGauge.gameObject.activeSelf != show)
+                BoostGauge.gameObject.SetActive(show);
             if (!show)
                 return;
 
             Vector3 anchor = _localVehicle.transform.position + Vector3.up * BoostGaugeHeight;
             BoostGauge.position = anchor;
-
-            // A world-space canvas reads correctly from the side its forward axis points away from.
             Vector3 away = anchor - local.GetTrackingData(VRCPlayerApi.TrackingDataType.Head).position;
-            if (away.sqrMagnitude > 0.0001f)
+            if (away.sqrMagnitude > .0001f)
                 BoostGauge.rotation = Quaternion.LookRotation(away);
         }
 
-        /// <summary>
-        /// Turns the scoreboard about the vertical axis to face the local player. Each client turns its
-        /// own copy, so a single board hanging over the field reads from either end.
-        /// </summary>
         private void UpdateScoreboardFacing(VRCPlayerApi local, bool hasLocal)
         {
             if (Scoreboard == null || !hasLocal)
                 return;
-
             Vector3 away = Scoreboard.position - local.GetPosition();
             away.y = 0f;
-
-            if (away.sqrMagnitude > 0.01f)
+            if (away.sqrMagnitude > .01f)
                 Scoreboard.rotation = Quaternion.LookRotation(away);
         }
 
-        /// <summary>
-        /// Tells the local player where they stand: on which team, or waiting for a car to come free.
-        /// Blank for a player who holds no seat, which is everyone outside the arena.
-        /// </summary>
         private void UpdateLocalStatus(VRCPlayerApi local, bool hasLocal)
         {
             if (LocalStatusText == null)
                 return;
 
-            int status = StatusNotSeated;
-            if (hasLocal && Spawner != null && Spawner.IsSeated(local))
-                status = _localVehicle != null ? Spawner.GetPlayerTeam(local) : StatusWaitingForCar;
-
+            int status = -2;
+            if (hasLocal && Spawner != null && Spawner.LocalPlayerInArena)
+            {
+                status = _localVehicle != null ? Spawner.GetPlayerTeam(local) : -1;
+                if (status >= 0 && Spawner.RequireDriveConsole && !Spawner.DriveModeActive)
+                    status += 2;
+            }
             if (status == _shownLocalStatus)
                 return;
-
             _shownLocalStatus = status;
 
-            if (status == 0)
+            LocalStatusText.color = Color.white;
+            if (status == 0 || status == 2)
             {
-                LocalStatusText.text = "YOU DRIVE FOR BLUE";
+                LocalStatusText.text = status == 0 ? "BLUE  /  DRIVING" : "BLUE  /  USE DRIVE";
                 LocalStatusText.color = BlueTeamColor;
             }
-            else if (status == 1)
+            else if (status == 1 || status == 3)
             {
-                LocalStatusText.text = "YOU DRIVE FOR ORANGE";
+                LocalStatusText.text = status == 1 ? "ORANGE  /  DRIVING" : "ORANGE  /  USE DRIVE";
                 LocalStatusText.color = OrangeTeamColor;
-            }
-            else if (status == StatusWaitingForCar)
-            {
-                LocalStatusText.text = "ALL CARS ARE TAKEN - YOU GET THE NEXT ONE TO COME FREE";
-                LocalStatusText.color = Color.white;
             }
             else
             {
-                LocalStatusText.text = "";
+                LocalStatusText.text = status == -1 ? "WAITING FOR A CAR" : "";
             }
         }
 
@@ -239,262 +156,185 @@ namespace RocketLeague
         {
             if (!_showingCountdown)
                 return;
-
-            _countdownTimer -= Time.deltaTime;
-
+            _countdownTimer = _showingGo || Manager == null ? _countdownTimer - Time.deltaTime : Manager.PhaseTimeRemaining;
             if (_countdownTimer <= 0f)
-            {
                 HideCountdown();
-            }
-            else
-            {
-                int displayNumber = Mathf.CeilToInt(_countdownTimer);
-                if (CountdownText != null)
-                {
-                    if (displayNumber <= 0)
-                        CountdownText.text = "GO!";
-                    else
-                        CountdownText.text = displayNumber.ToString();
-                }
-            }
+            else if (!_showingGo)
+                WriteCountdown(_countdownTimer);
+        }
+
+        private void WriteCountdown(float remaining)
+        {
+            int value = Mathf.CeilToInt(remaining);
+            if (CountdownText == null || _shownCountdown == value)
+                return;
+            _shownCountdown = value;
+            CountdownText.text = value.ToString();
         }
 
         private void UpdateGoalDisplay()
         {
-            if (_goalDisplayTimer > 0f)
-            {
-                _goalDisplayTimer -= Time.deltaTime;
-                if (_goalDisplayTimer <= 0f && GoalScoredPanel != null)
-                {
-                    GoalScoredPanel.SetActive(false);
-                }
-            }
+            if (_goalDisplayTimer <= 0f)
+                return;
+            _goalDisplayTimer -= Time.deltaTime;
+            if (_goalDisplayTimer <= 0f)
+                SetPanel(GoalScoredPanel, false);
         }
 
         private void UpdateLobbyUI()
         {
             if (Manager == null)
                 return;
-
-            bool inLobby = Manager.State == GameState.Lobby;
-
-            if (LobbyPanel != null && LobbyPanel.activeSelf != inLobby)
-                LobbyPanel.SetActive(inLobby);
-
-            // The players a match would be played by: the ones in the arena, when there is a roster to
-            // ask. This allocated an unused 80-element player array every frame as well.
-            if (PlayerCountText != null && inLobby)
+            bool lobby = Manager.State == GameState.Lobby;
+            SetPanel(LobbyPanel, lobby);
+            if (PlayerCountText != null && lobby)
             {
-                int count = Spawner != null ? Spawner.SeatedPlayerCount : VRCPlayerApi.GetPlayerCount();
+                int count = Spawner != null ? Spawner.DriverCount : VRCPlayerApi.GetPlayerCount();
                 if (count != _shownPlayerCount)
                 {
                     _shownPlayerCount = count;
-                    PlayerCountText.text = Spawner != null ? $"Players in the arena: {count}" : $"Players: {count}";
+                    PlayerCountText.text = count == 1 ? "1 DRIVER READY" : $"{count} DRIVERS READY";
                 }
             }
 
-            // Only master can start match
             if (StartMatchButton != null)
-                StartMatchButton.interactable = Networking.IsMaster;
+                StartMatchButton.interactable = Manager.CanRequestPlay && (Spawner == null || _localVehicle != null);
         }
 
-        /// <summary>
-        /// Updates the score display.
-        /// </summary>
         public void UpdateScores(int blueScore, int orangeScore)
         {
-            if (BlueScoreText != null)
-                BlueScoreText.text = blueScore.ToString();
-
-            if (OrangeScoreText != null)
-                OrangeScoreText.text = orangeScore.ToString();
+            if (BlueScoreText != null) BlueScoreText.text = blueScore.ToString();
+            if (OrangeScoreText != null) OrangeScoreText.text = orangeScore.ToString();
         }
 
-        /// <summary>
-        /// Updates the match timer display.
-        /// </summary>
         public void UpdateTimer(float timeRemaining)
         {
             if (TimerText == null)
                 return;
-
-            if (timeRemaining <= 0f && Manager != null && Manager.State == GameState.Overtime)
-            {
-                TimerText.text = "+0:00";
-                TimerText.color = OrangeTeamColor;
-            }
-            else
-            {
-                TimerText.text = RocketLeagueManager.FormatTime(Mathf.Max(0f, timeRemaining));
-                TimerText.color = timeRemaining <= 30f ? OrangeTeamColor : Color.white;
-            }
-        }
-
-        /// <summary>
-        /// Shows the goal scored overlay.
-        /// </summary>
-        public void ShowGoalScored(int scoringTeam)
-        {
-            if (GoalScoredPanel == null)
+            bool overtime = Manager != null && Manager.State == GameState.Overtime;
+            int seconds = overtime ? Mathf.FloorToInt(Manager.OvertimeElapsed) : Mathf.CeilToInt(Mathf.Max(0f, timeRemaining));
+            if (seconds == _shownClock && overtime == _shownOvertime)
                 return;
 
-            GoalScoredPanel.SetActive(true);
-            _goalDisplayTimer = GoalDisplayDuration;
+            _shownClock = seconds;
+            _shownOvertime = overtime;
+            string formatted = RocketLeagueManager.FormatTime(seconds);
+            TimerText.text = overtime ? "+" + formatted : formatted;
+            TimerText.color = overtime || seconds <= 30 ? OrangeTeamColor : Color.white;
+        }
 
+        public void ShowGoalScored(int defendedTeam) => ShowGoalFor(defendedTeam, GoalDisplayDuration);
+
+        public void ShowGoalFor(int defendedTeam, float seconds)
+        {
+            if (seconds <= 0f)
+                return;
+            SetPanel(GoalScoredPanel, true);
+            _goalDisplayTimer = seconds;
+            bool blue = defendedTeam == 1;
             if (GoalScoredText != null)
             {
-                // Opposite team scored
-                bool blueScored = scoringTeam == 1;
-                GoalScoredText.text = "GOAL!";
-                GoalScoredText.color = blueScored ? BlueTeamColor : OrangeTeamColor;
+                GoalScoredText.text = "GOAL";
+                GoalScoredText.color = blue ? BlueTeamColor : OrangeTeamColor;
             }
-
             if (GoalScorerText != null)
             {
-                bool blueScored = scoringTeam == 1;
-                GoalScorerText.text = blueScored ? "BLUE TEAM" : "ORANGE TEAM";
-                GoalScorerText.color = blueScored ? BlueTeamColor : OrangeTeamColor;
+                GoalScorerText.text = blue ? "BLUE SCORES" : "ORANGE SCORES";
+                GoalScorerText.color = blue ? BlueTeamColor : OrangeTeamColor;
             }
         }
 
-        /// <summary>
-        /// Shows the countdown overlay.
-        /// </summary>
         public void ShowCountdown(float duration)
         {
-            if (CountdownPanel == null)
-                return;
-
-            CountdownPanel.SetActive(true);
             _countdownTimer = duration;
-            _showingCountdown = true;
-
-            if (CountdownText != null)
-                CountdownText.text = Mathf.CeilToInt(duration).ToString();
+            _showingCountdown = duration > 0f;
+            _showingGo = false;
+            _shownCountdown = -1;
+            SetPanel(CountdownPanel, _showingCountdown);
+            if (_showingCountdown) WriteCountdown(duration);
         }
 
-        /// <summary>
-        /// Hides the countdown overlay.
-        /// </summary>
+        public void ShowGo(float seconds)
+        {
+            if (seconds <= 0f)
+                return;
+            SetPanel(CountdownPanel, true);
+            _showingCountdown = true;
+            _showingGo = true;
+            _countdownTimer = seconds;
+            if (CountdownText != null) CountdownText.text = "GO";
+        }
+
         public void HideCountdown()
         {
             _showingCountdown = false;
-
-            if (CountdownPanel != null)
-                CountdownPanel.SetActive(false);
+            _showingGo = false;
+            SetPanel(CountdownPanel, false);
         }
 
-        /// <summary>
-        /// Shows the overtime indicator.
-        /// </summary>
-        public void ShowOvertime()
-        {
-            if (OvertimePanel != null)
-                OvertimePanel.SetActive(true);
-        }
+        public void ShowOvertime() => SetPanel(OvertimePanel, true);
 
-        /// <summary>
-        /// Puts every overlay that belongs to a match state where that state says it should be: raises
-        /// the ones the state calls for and lowers the rest. Driven by RocketLeagueManager whenever the
-        /// synced state changes, on the owner and on everyone else alike.
-        ///
-        /// The goal banner is the exception. It is raised by the goal event, which carries the scoring
-        /// team, and runs on its own timer; this only takes it down once play has moved on.
-        /// </summary>
-        /// <param name="countdownRemaining">Seconds left on the kickoff countdown, when that is the state.</param>
-        /// <param name="winningTeam">1 = Blue, 0 = Orange. Only read at Game Over.</param>
         public void ApplyMatchState(GameState state, float countdownRemaining, int winningTeam)
         {
-            if (state == GameState.Countdown)
-                ShowCountdown(countdownRemaining);
-            else
-                HideCountdown();
+            if (PhaseText != null)
+            {
+                switch (state)
+                {
+                    case GameState.Countdown: PhaseText.text = "KICKOFF"; break;
+                    case GameState.Playing: PhaseText.text = "LIVE"; break;
+                    case GameState.GoalScored: PhaseText.text = "GOAL"; break;
+                    case GameState.Overtime: PhaseText.text = "GOLDEN GOAL"; break;
+                    case GameState.GameOver: PhaseText.text = "FINAL"; break;
+                    default: PhaseText.text = "PRACTICE"; break;
+                }
+            }
 
-            if (OvertimePanel != null)
-                OvertimePanel.SetActive(state == GameState.Overtime);
+            if (state == GameState.Countdown) ShowCountdown(countdownRemaining);
+            else HideCountdown();
 
-            if (state == GameState.GameOver)
-                ShowGameOver(winningTeam);
-            else if (GameOverPanel != null)
-                GameOverPanel.SetActive(false);
+            SetPanel(LobbyPanel, state == GameState.Lobby);
+            SetPanel(OvertimePanel, state == GameState.Overtime);
+            if (state == GameState.GameOver) ShowGameOver(winningTeam);
+            else SetPanel(GameOverPanel, false);
 
-            if (state != GameState.GoalScored && state != GameState.GameOver)
+            if (state != GameState.GoalScored)
             {
                 _goalDisplayTimer = 0f;
-
-                if (GoalScoredPanel != null)
-                    GoalScoredPanel.SetActive(false);
+                SetPanel(GoalScoredPanel, false);
             }
         }
 
-        /// <summary>
-        /// Shows the game over screen.
-        /// </summary>
         public void ShowGameOver(int winningTeam)
         {
-            if (GameOverPanel == null)
+            SetPanel(GameOverPanel, true);
+            if (WinnerText == null)
                 return;
-
-            GameOverPanel.SetActive(true);
-
-            if (WinnerText != null)
-            {
-                bool blueWon = winningTeam == 1;
-                WinnerText.text = blueWon ? "BLUE WINS!" : "ORANGE WINS!";
-                WinnerText.color = blueWon ? BlueTeamColor : OrangeTeamColor;
-            }
+            bool blue = winningTeam == 1;
+            WinnerText.text = blue ? "BLUE WINS" : "ORANGE WINS";
+            WinnerText.color = blue ? BlueTeamColor : OrangeTeamColor;
         }
 
-        /// <summary>
-        /// Hides all overlay panels.
-        /// </summary>
         public void HideAllOverlays()
         {
-            if (GoalScoredPanel != null)
-                GoalScoredPanel.SetActive(false);
-
-            if (CountdownPanel != null)
-                CountdownPanel.SetActive(false);
-
-            if (GameOverPanel != null)
-                GameOverPanel.SetActive(false);
-
-            if (OvertimePanel != null)
-                OvertimePanel.SetActive(false);
-
-            if (LobbyPanel != null)
-                LobbyPanel.SetActive(false);
-
-            _showingCountdown = false;
+            HideCountdown();
+            SetPanel(GoalScoredPanel, false);
+            SetPanel(GameOverPanel, false);
+            SetPanel(OvertimePanel, false);
+            SetPanel(LobbyPanel, false);
             _goalDisplayTimer = 0f;
         }
 
-        /// <summary>
-        /// Called when start match button is pressed.
-        /// </summary>
+        private void SetPanel(GameObject panel, bool visible)
+        {
+            if (panel != null && panel.activeSelf != visible)
+                panel.SetActive(visible);
+        }
+
         public void OnStartMatchPressed()
         {
-            if (Manager != null)
-                Manager.StartMatch();
+            if (Manager != null) Manager.RequestPlay();
         }
 
-        /// <summary>
-        /// Called when rematch button is pressed.
-        /// </summary>
-        public void OnRematchPressed()
-        {
-            if (Manager != null)
-            {
-                Manager.ResetMatch();
-                HideAllOverlays();
-
-                if (LobbyPanel != null)
-                    LobbyPanel.SetActive(true);
-
-                // Only the master's reset goes through. For anyone else the match is still wherever it
-                // was, so put back whatever the hide above took down.
-                Manager.RefreshHud();
-            }
-        }
+        public void OnRematchPressed() => OnStartMatchPressed();
     }
 }

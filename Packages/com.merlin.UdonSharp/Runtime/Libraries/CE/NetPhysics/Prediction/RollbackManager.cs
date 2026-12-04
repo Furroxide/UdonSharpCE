@@ -34,6 +34,9 @@ namespace UdonSharp.CE.NetPhysics
         /// for how the allowance grows with speed.
         /// </summary>
         public float PositionThreshold = 0.05f;
+        public float RotationThresholdDegrees = 2f;
+        public float VelocityThreshold = 0.4f;
+        public float AngularVelocityThreshold = 0.35f;
 
         /// <summary>
         /// Furthest, in frames, a received state is extrapolated forward when this client holds no
@@ -89,7 +92,7 @@ namespace UdonSharp.CE.NetPhysics
             VRCPlayerApi local = Networking.LocalPlayer;
             int localPlayerId = local != null && local.IsValid() ? local.playerId : -1;
 
-            Reconcile(serverFrame, serverState, _world.Entities, _world.EntityCount, _world.CurrentFrame, _world.TickRate, localPlayerId);
+            Reconcile(serverFrame, serverState, _world.Entities, _world.EntityCount, _world.CurrentFrame, _world.EffectiveTickRate, localPlayerId);
         }
 
         /// <summary>
@@ -169,7 +172,7 @@ namespace UdonSharp.CE.NetPhysics
                     historyFromFrame = int.MinValue;
                 }
 
-                if (!needsCorrection || PositionDelta.magnitude <= minimumError)
+                if (!needsCorrection || (minimumError > 0f && PositionDelta.magnitude <= minimumError))
                     continue;
 
                 entity.ApplyCorrectionDelta(PositionDelta, RotationDelta, VelocityDelta, AngularVelocityDelta);
@@ -186,7 +189,7 @@ namespace UdonSharp.CE.NetPhysics
         /// Measures one entity's prediction error: the authority's state minus this client's recorded
         /// state for the same frame. Returns true, with the error in <see cref="PositionDelta"/>,
         /// <see cref="RotationDelta"/>, <see cref="VelocityDelta"/> and
-        /// <see cref="AngularVelocityDelta"/>, when the position error is past the tolerance.
+        /// <see cref="AngularVelocityDelta"/>, when any of those errors exceeds its tolerance.
         /// </summary>
         public bool CalculateCorrection(PhysicsSnapshot serverState, int serverIndex, PhysicsSnapshot localState, int localIndex, float slackSeconds)
         {
@@ -200,15 +203,27 @@ namespace UdonSharp.CE.NetPhysics
             Vector3 localVelocity = localState.Velocities[localIndex];
 
             PositionDelta = serverState.Positions[serverIndex] - localState.Positions[localIndex];
-
-            float tolerance = CalculateTolerance(PositionThreshold, serverVelocity.magnitude, localVelocity.magnitude, slackSeconds);
-            if (PositionDelta.magnitude <= tolerance)
-                return false;
-
             RotationDelta = serverState.Rotations[serverIndex] * Quaternion.Inverse(localState.Rotations[localIndex]);
             VelocityDelta = serverVelocity - localVelocity;
-            AngularVelocityDelta = serverState.AngularVelocities[serverIndex] - localState.AngularVelocities[localIndex];
-            return true;
+            Vector3 serverAngular = serverState.AngularVelocities[serverIndex];
+            Vector3 localAngular = localState.AngularVelocities[localIndex];
+            AngularVelocityDelta = serverAngular - localAngular;
+            return FilterCorrection(serverVelocity.magnitude, localVelocity.magnitude, serverAngular.magnitude, localAngular.magnitude, slackSeconds);
+        }
+
+        private bool FilterCorrection(float serverSpeed, float localSpeed, float serverSpin, float localSpin, float slackSeconds)
+        {
+            float distanceSlack = CalculateTolerance(PositionThreshold, serverSpeed, localSpeed, slackSeconds);
+            float rotationSlack = CalculateTolerance(RotationThresholdDegrees, serverSpin * Mathf.Rad2Deg, localSpin * Mathf.Rad2Deg, slackSeconds);
+            bool position = PositionDelta.magnitude > distanceSlack;
+            bool rotation = Quaternion.Angle(Quaternion.identity, RotationDelta) > rotationSlack;
+            bool velocity = VelocityDelta.magnitude > VelocityThreshold;
+            bool angularVelocity = AngularVelocityDelta.magnitude > AngularVelocityThreshold;
+            if (!position) PositionDelta = Vector3.zero;
+            if (!rotation) RotationDelta = Quaternion.identity;
+            if (!velocity) VelocityDelta = Vector3.zero;
+            if (!angularVelocity) AngularVelocityDelta = Vector3.zero;
+            return position || rotation || velocity || angularVelocity;
         }
 
         /// <summary>
@@ -251,14 +266,12 @@ namespace UdonSharp.CE.NetPhysics
             Vector3 presentPosition = ExtrapolatePosition(serverState.Positions[serverIndex], serverVelocity, framesOld, MaxRollbackFrames, tickDelta);
             PositionDelta = presentPosition - entity.CorrectedPosition;
 
-            float tolerance = CalculateTolerance(PositionThreshold, serverVelocity.magnitude, localVelocity.magnitude, slackSeconds);
-            if (PositionDelta.magnitude <= tolerance)
-                return false;
-
             RotationDelta = serverState.Rotations[serverIndex] * Quaternion.Inverse(entity.CorrectedRotation);
             VelocityDelta = serverVelocity - localVelocity;
-            AngularVelocityDelta = serverState.AngularVelocities[serverIndex] - entity.AngularVelocity;
-            return true;
+            Vector3 serverAngular = serverState.AngularVelocities[serverIndex];
+            Vector3 localAngular = entity.AngularVelocity;
+            AngularVelocityDelta = serverAngular - localAngular;
+            return FilterCorrection(serverVelocity.magnitude, localVelocity.magnitude, serverAngular.magnitude, localAngular.magnitude, slackSeconds);
         }
 
         /// <summary>

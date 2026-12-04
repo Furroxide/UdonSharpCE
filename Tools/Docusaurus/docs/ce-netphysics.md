@@ -1,30 +1,15 @@
 # CE NetPhysics
 
-CE.NetPhysics is a networked physics framework designed for predictive, tick-based simulation with client input streaming and server-authoritative state updates.
+CE.NetPhysics coordinates predictive, tick-based physics across VRChat clients. The world object's owner publishes authoritative snapshots, and each vehicle owner publishes their driver's input.
 
 ## Quick Start
 
-```csharp
-using UdonSharp;
-using UdonSharp.CE.NetPhysics;
-using UnityEngine;
+1. Add a `NetPhysicsWorld` to the simulation root. Place the balls and vehicles beneath it.
+2. Give each entity a Rigidbody and collider. Put an `InputRecorder` on each `NetVehicle` GameObject so the recorder shares vehicle ownership. The entity and recorder find their world automatically. An explicit `World` reference takes precedence over the hierarchy.
+3. Call `vehicle.AssignDriverOwnership(player)` from the simulation authority. It hands the player the vehicle and its recorder together. Pass `null` to return the vehicle to the authority.
+4. Open **Udon CE > Dev Tools > World Validator** to check entity IDs, bodies, recorder ownership, state bounds, and conflicting object sync. Its fixes can add a missing recorder or refresh the VRChat component list while keeping the scene object's network ID. The world component's **Assign Stable Entity IDs** context action fills in empty physics IDs and preserves existing ones.
 
-public class NetPhysicsBootstrap : UdonSharpBehaviour
-{
-    public NetPhysicsWorld world;
-    public InputRecorder inputRecorder;
-    public NetVehicle vehicle;
-
-    void Start()
-    {
-        // Wire references
-        inputRecorder.World = world;
-        vehicle.World = world;
-
-        world.RegisterEntity(vehicle); // Safe even when the vehicle or world Start ran first.
-    }
-}
-```
+The Vector Cup station in the CE Showcase demonstrates a complete scene with a ball, four vehicles, charge pads, and timed match phases.
 
 ## Key Components
 
@@ -53,6 +38,9 @@ public class NetPhysicsBootstrap : UdonSharpBehaviour
 | `BroadcastState()` / `ReceiveState()` | Send and receive snapshot data. |
 | `MaxEntitiesPerStatePacket` | Default cap 32; actual cap also respects the packet and state bandwidth budgets. |
 | `StateBoundsMin` / `StateBoundsMax` | Position encoding box relative to the world transform, shared by all clients. |
+| `InputTimeoutSeconds` | Holds remote controls across short packet gaps and returns to neutral after sustained silence. Defaults to 0.6 seconds. |
+| `SetControlsLocked()` | Suspends driving while snapshots continue. Use during kickoff or another game phase that repositions bodies. |
+| `NetPhysicsEntity.Teleport()` / `SetSimulationPaused()` | Reset a body's pose and velocity, or pause it while preserving continuous collision detection when it resumes. |
 
 ## InputFrame Summary
 
@@ -81,14 +69,15 @@ Button flags in `InputFrame`:
 | `SendRate` / `MinSendRate` | `15` / `5` Hz. |
 | `InputBytesPerSecondBudget` | `4096`, shared across driven vehicles; the minimum send rate and redundancy can exceed this soft budget. |
 | `UseStickForDodge` | `true` |
+| `SeparateDesktopBrake` | `true`; desktop Drop controls the handbrake. VR uses Grab. |
 
 Input comes from VRChat input callbacks rather than configurable Unity input axes.
 
 ## Input Flow
 
 - Clients record local input each frame via `InputRecorder`.
-- The master buffers inputs and simulates authoritative state.
-- Clients predict local state and correct using snapshots.
+- The world owner buffers inputs and simulates authoritative state. The recorder accepts a packet when its player ID matches both the current vehicle driver and the recorder's owner.
+- Clients predict local state and reconcile position, rotation, and velocity using snapshots.
 
 ## Predicted vs Owner State
 
@@ -132,8 +121,8 @@ fields; that is left to review. See [Sync Authority](ce-net#sync-authority) for 
 
 - Keep `MaxEntitiesPerStatePacket` aligned with your state budget.
 - Set `NetPhysicsWorld.StateBoundsMin/Max` to cover all motion relative to the world transform. Positions outside the box clamp to its surface. The defaults reach 100 m to either side of the world object horizontally, and from 10 m below it to 150 m above, which is higher than a default `NetVehicle` can climb even with no drag. Each axis is quantized to 65,536 steps across the box, so with the defaults a position arrives within about 1.5 mm per axis; a larger box costs precision in proportion.
-- Leave `_entityId` at -1 and the world numbers entities by their place in the scene hierarchy (sibling index from the scene root down, ancestors first), stepping over any id set by hand, so every client agrees whatever order the entities started in. Set the id by hand for an entity that shares its GameObject with another or is reparented or reordered at runtime.
-- `NetVehicle.MaxThrottle`, `MaxBrake` and `MaxBoost` are forces in newtons and `JumpImpulse`, `DodgeImpulse` and `DoubleJumpImpulse` are impulses in newton-seconds, so a heavier `Rigidbody` accelerates less. `VehiclePreset` derives them from mass, top speed and time to reach it.
+- Leave `_entityId` at -1 for authored children. The world reserves those IDs at startup, including inactive children, in hierarchy order. Existing IDs stay stable when another entity registers or leaves. Give entities outside the hierarchy or spawned independently at runtime explicit IDs from 0 to 65534. Each client must give the same physical entity the same ID.
+- `NetVehicle.MaxThrottle`, `MaxBrake` and `MaxBoost` are forces in newtons. Jump and dodge values are impulses in newton-seconds. `VehiclePreset` applies a collider size in world metres and derives throttle and brake force from mass and acceleration times. The preset's `MaxSpeed` tapers drive force near the target and `TurnRadius` controls low-speed steering. Boost can exceed the drive speed target.
 - `NetVehicle.GroundedThreshold` is how far below the underside of the vehicle's `BoxCollider` the ground may be for it to count as grounded. Triggers never count as ground.
 - Use `VehiclePreset` assets to share tuning across vehicles.
 
@@ -141,7 +130,7 @@ fields; that is left to review. See [Sync Authority](ce-net#sync-authority) for 
 
 - State packets default to a 32-entity cap and are further limited by payload size and the configured bandwidth budget.
 - `NetVehicle` expects a `Rigidbody` and uses physics forces for movement.
-- Authority flows from the master; clients should treat local state as predicted.
+- The instance master takes world ownership during normal startup and master handoff. State authority follows the actual world object owner.
 
 ## Common Pitfalls
 

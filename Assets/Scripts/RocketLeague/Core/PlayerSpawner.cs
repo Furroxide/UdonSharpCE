@@ -34,6 +34,8 @@ namespace RocketLeague
 
         [Header("Settings")]
         public bool AutoAssignTeams = true;
+        [Tooltip("Give a car on arrival and wait for the player to use the drive console before reading controls.")]
+        public bool RequireDriveConsole;
 
         [Header("Team Colors")]
         [Tooltip("Tints each driven car with its team's colour, so the teams can be told apart on the field.")]
@@ -63,6 +65,11 @@ namespace RocketLeague
         private bool _localPlayerInArena;
         private int _seatRetriesLeft;
         private bool _seatCheckPending;
+        private bool _roundLocked;
+        private bool _driveModeActive;
+        private bool _checkingDepartedSeats;
+        private NetVehicle _driveVehicle;
+        private float[] _recoverAt;
 
         private MaterialPropertyBlock _tintBlock;
 
@@ -84,6 +91,9 @@ namespace RocketLeague
 
         public int BluePlayerCount => _bluePlayerCount;
         public int OrangePlayerCount => _orangePlayerCount;
+        public int DriverCount => _bluePlayerCount + _orangePlayerCount;
+        public bool LocalPlayerInArena => _localPlayerInArena;
+        public bool DriveModeActive => _driveModeActive;
 
         private void Start()
         {
@@ -132,8 +142,46 @@ namespace RocketLeague
         {
             // Without this, a master handover leaves the roster owned by a player who has left, and no
             // further join or leave is ever recorded.
-            if (newMaster != null && newMaster.isLocal)
-                EnsureOwnership();
+            if (newMaster != null && newMaster.isLocal && EnsureOwnership())
+                ScheduleSeatCheck();
+        }
+
+        public override void OnOwnershipTransferred(VRCPlayerApi player)
+        {
+            if (player != null && player.isLocal)
+                ScheduleSeatCheck();
+        }
+
+        private void ScheduleSeatCheck()
+        {
+            if (_checkingDepartedSeats)
+                return;
+            _checkingDepartedSeats = true;
+            SendCustomEventDelayedSeconds(nameof(_ReconcileDepartedSeats), .75f);
+        }
+
+        public void _ReconcileDepartedSeats()
+        {
+            _checkingDepartedSeats = false;
+            if (!Networking.IsOwner(gameObject))
+                return;
+            if (!Networking.IsNetworkSettled)
+            {
+                ScheduleSeatCheck();
+                return;
+            }
+
+            for (int i = MAX_PLAYERS - 1; i >= 0; i--)
+            {
+                if (!IsSlotOccupied(i))
+                    continue;
+                VRCPlayerApi player = VRCPlayerApi.GetPlayerById(_slotPlayerIds[i]);
+                if (player == null || !player.IsValid())
+                    LeaveArena(_slotPlayerIds[i]);
+            }
+
+            if (FillVacantVehicles())
+                RequestSerialization();
         }
 
         /// <summary>Returns the slot already held by this player, or -1.</summary>
@@ -185,8 +233,18 @@ namespace RocketLeague
 
         private void ReleaseSlot(int slot)
         {
-            if (slot >= 0 && slot < MAX_PLAYERS)
-                _slotPlayerIds[slot] = -1;
+            // Keep the remaining seats in arrival order. Reusing an earlier hole let a newcomer
+            // jump ahead of everyone already waiting for a car.
+            for (int i = slot; i < MAX_PLAYERS - 1; i++)
+            {
+                _slotPlayerIds[i] = _slotPlayerIds[i + 1];
+                _playerTeams[i] = _playerTeams[i + 1];
+                _playerVehicleIndices[i] = _playerVehicleIndices[i + 1];
+            }
+
+            _slotPlayerIds[MAX_PLAYERS - 1] = -1;
+            _playerTeams[MAX_PLAYERS - 1] = -1;
+            _playerVehicleIndices[MAX_PLAYERS - 1] = -1;
         }
 
         public override void OnPlayerJoined(VRCPlayerApi player)
@@ -226,6 +284,8 @@ namespace RocketLeague
         /// </summary>
         public void RequestJoinArena()
         {
+            if (NetworkCalling.InNetworkCall)
+                return;
             SetLocalPlayerInArena(true);
             _seatRetriesLeft = SeatRequestRetries;
             SendSeatRequest();
@@ -237,6 +297,8 @@ namespace RocketLeague
         /// </summary>
         public void RequestLeaveArena()
         {
+            if (NetworkCalling.InNetworkCall)
+                return;
             SetLocalPlayerInArena(false);
             _seatRetriesLeft = SeatRequestRetries;
             SendSeatRequest();
@@ -351,13 +413,7 @@ namespace RocketLeague
             if (slot < 0)
                 return; // The arena is full; the player watches.
 
-            if (_playerVehicleIndices[slot] < 0)
-            {
-                int vehicleIndex = FindAvailableVehicle();
-                if (vehicleIndex >= 0)
-                    GiveVehicleToSlot(slot, vehicleIndex, player);
-            }
-
+            FillVacantVehicles();
             RequestSerialization();
         }
 
@@ -373,13 +429,9 @@ namespace RocketLeague
 
             int vehicleIndex = _playerVehicleIndices[slot];
 
-            if (_playerTeams[slot] == 0)
-                _bluePlayerCount = Mathf.Max(0, _bluePlayerCount - 1);
-            else if (_playerTeams[slot] == 1)
-                _orangePlayerCount = Mathf.Max(0, _orangePlayerCount - 1);
+            if (vehicleIndex >= 0)
+                AdjustTeamCount(_playerTeams[slot], -1);
 
-            _playerTeams[slot] = -1;
-            _playerVehicleIndices[slot] = -1;
             ReleaseSlot(slot);
 
             // Free the slot before releasing the vehicle: visibility is derived from the slot table,
@@ -395,13 +447,20 @@ namespace RocketLeague
         /// that team's end. Teams are picked here rather than at the seat because they are balanced over
         /// the players who drive -- a player waiting for a car is not on the field.
         /// </summary>
-        private void GiveVehicleToSlot(int slot, int vehicleIndex, VRCPlayerApi player)
+        private bool GiveVehicleToSlot(int slot, int vehicleIndex, VRCPlayerApi player)
         {
-            if (_playerTeams[slot] < 0)
-                AssignTeamToSlot(slot);
+            NetVehicle vehicle = VehiclePool[vehicleIndex];
+            if (!vehicle.AssignDriverOwnership(player))
+            {
+                ScheduleSeatCheck();
+                return false;
+            }
 
+            AssignTeamToSlot(slot);
             _playerVehicleIndices[slot] = vehicleIndex;
-            AssignVehicleToPlayer(vehicleIndex, player, _playerTeams[slot]);
+            SpawnAtClearSpot(vehicle, _playerTeams[slot]);
+            ApplyVehicleAssignments();
+            return true;
         }
 
         /// <summary>
@@ -412,16 +471,21 @@ namespace RocketLeague
         /// </summary>
         private int AssignTeamToSlot(int slot)
         {
-            // Balance teams, or default everyone to blue
-            int team = AutoAssignTeams && _bluePlayerCount > _orangePlayerCount ? 1 : 0;
+            int team = _playerTeams[slot];
+            if (team < 0)
+                team = AutoAssignTeams && _bluePlayerCount > _orangePlayerCount ? 1 : 0;
 
             _playerTeams[slot] = team;
-            if (team == 0)
-                _bluePlayerCount++;
-            else
-                _orangePlayerCount++;
-
+            AdjustTeamCount(team, 1);
             return team;
+        }
+
+        private void AdjustTeamCount(int team, int change)
+        {
+            if (team == 0)
+                _bluePlayerCount = Mathf.Max(0, _bluePlayerCount + change);
+            else if (team == 1)
+                _orangePlayerCount = Mathf.Max(0, _orangePlayerCount + change);
         }
 
         /// <summary>
@@ -431,27 +495,21 @@ namespace RocketLeague
         /// an empty pool stayed on foot for good: the car a departing driver left behind sat hidden until
         /// somebody new joined and was given it instead.
         /// </summary>
-        private void HandVehicleToWaitingPlayer(int vehicleIndex)
+        private bool HandVehicleToWaitingPlayer(int vehicleIndex)
         {
-            if (VehiclePool == null || vehicleIndex < 0 || vehicleIndex >= VehiclePool.Length)
-                return;
-
-            if (VehiclePool[vehicleIndex] == null)
-                return;
+            if (VehiclePool == null || vehicleIndex < 0 || vehicleIndex >= VehiclePool.Length || VehiclePool[vehicleIndex] == null)
+                return false;
 
             int slot = FindSlotWaitingForVehicle(0);
             while (slot >= 0)
             {
                 VRCPlayerApi waiting = VRCPlayerApi.GetPlayerById(_slotPlayerIds[slot]);
                 if (waiting != null && waiting.IsValid())
-                {
-                    GiveVehicleToSlot(slot, vehicleIndex, waiting);
-                    return;
-                }
+                    return GiveVehicleToSlot(slot, vehicleIndex, waiting);
 
-                // This slot's own player is on the way out too; their leave will free it.
                 slot = FindSlotWaitingForVehicle(slot + 1);
             }
+            return false;
         }
 
         /// <summary>First occupied slot at or after <paramref name="startSlot"/> with no vehicle, or -1.</summary>
@@ -475,7 +533,7 @@ namespace RocketLeague
         }
 
         /// <summary>
-        /// Get the team for a player (0 = Blue, 1 = Orange, -1 = not driving).
+        /// Get the team for a player (0 = Blue, 1 = Orange, -1 = unassigned).
         /// </summary>
         public int GetPlayerTeam(VRCPlayerApi player)
         {
@@ -548,8 +606,10 @@ namespace RocketLeague
                 }
 
                 Transform spawnPoint = GetSpawnPointForTeam(team, spawnIndex);
-                if (spawnPoint != null)
-                    RespawnVehicle(vehicle, spawnPoint, GetSpawnLaneOffset(team, spawnIndex));
+                if (spawnPoint == null)
+                    continue;
+                vehicle.Teleport(spawnPoint.position + GetSpawnLaneOffset(team, spawnIndex), spawnPoint.rotation);
+                vehicle._ApplySharedRespawn();
             }
         }
 
@@ -584,17 +644,21 @@ namespace RocketLeague
         /// </summary>
         private Transform GetSpawnPointForTeam(int team, int index)
         {
-            if (index < 0)
-                index = 0;
+            Transform[] points = GetTeamSpawnPoints(team);
+            int count = CountSpawnPoints(points);
+            if (count == 0)
+                return null;
 
-            if (team == 0 && BlueSpawnPoints != null && BlueSpawnPoints.Length > 0)
+            int remaining = Mathf.Max(0, index) % count;
+            for (int i = 0; i < points.Length; i++)
             {
-                return BlueSpawnPoints[index % BlueSpawnPoints.Length];
+                if (points[i] == null)
+                    continue;
+                if (remaining == 0)
+                    return points[i];
+                remaining--;
             }
-            else if (team == 1 && OrangeSpawnPoints != null && OrangeSpawnPoints.Length > 0)
-            {
-                return OrangeSpawnPoints[index % OrangeSpawnPoints.Length];
-            }
+
             return null;
         }
 
@@ -606,9 +670,7 @@ namespace RocketLeague
         /// </summary>
         private Vector3 GetSpawnLaneOffset(int team, int index)
         {
-            int count = team == 0 && BlueSpawnPoints != null ? BlueSpawnPoints.Length
-                : team == 1 && OrangeSpawnPoints != null ? OrangeSpawnPoints.Length
-                : 0;
+            int count = CountSpawnPoints(GetTeamSpawnPoints(team));
 
             if (count <= 0 || index < count)
                 return Vector3.zero;
@@ -619,6 +681,29 @@ namespace RocketLeague
 
             int lap = index / count;
             return point.right * (lap * SpawnLaneSpacing);
+        }
+
+        private Transform[] GetTeamSpawnPoints(int team)
+        {
+            if (team == 0)
+                return BlueSpawnPoints;
+            if (team == 1)
+                return OrangeSpawnPoints;
+            return null;
+        }
+
+        private int CountSpawnPoints(Transform[] points)
+        {
+            if (points == null)
+                return 0;
+
+            int count = 0;
+            for (int i = 0; i < points.Length; i++)
+            {
+                if (points[i] != null)
+                    count++;
+            }
+            return count;
         }
 
         /// <summary>
@@ -642,16 +727,20 @@ namespace RocketLeague
         /// </summary>
         private int FindClearSpawnIndex(int team, NetVehicle self)
         {
-            int candidates = VehiclePool != null ? VehiclePool.Length : 0;
+            if (VehiclePool == null)
+                return -1;
+
+            int count = CountSpawnPoints(GetTeamSpawnPoints(team));
+            if (count == 0)
+                return -1;
+
+            int candidates = Mathf.Max(VehiclePool.Length, count);
             int bestIndex = -1;
             float bestClearance = -1f;
 
             for (int index = 0; index < candidates; index++)
             {
                 Transform point = GetSpawnPointForTeam(team, index);
-                if (point == null)
-                    return -1;
-
                 float clearance = ClearanceAround(point.position + GetSpawnLaneOffset(team, index), self);
 
                 // A car needs a lane's width of room.
@@ -689,53 +778,61 @@ namespace RocketLeague
 
         private void RespawnVehicle(NetVehicle vehicle, Transform spawnPoint, Vector3 offset)
         {
-            vehicle.Position = spawnPoint.position + offset;
-            vehicle.Rotation = spawnPoint.rotation;
-            vehicle.Velocity = Vector3.zero;
-            vehicle.AngularVelocity = Vector3.zero;
-            vehicle.ResetVehicle();
+            vehicle.Teleport(spawnPoint.position + offset, spawnPoint.rotation);
+            if (vehicle.World == null || vehicle.World.IsAuthority)
+                vehicle.ResetVehicle();
         }
 
-        private int FindAvailableVehicle()
+        public void RecoverVehicles(Vector3 fieldCenter, Vector2 halfSize)
         {
             if (VehiclePool == null)
-                return -1;
+                return;
+            if (_recoverAt == null || _recoverAt.Length != VehiclePool.Length)
+                _recoverAt = new float[VehiclePool.Length];
 
             for (int i = 0; i < VehiclePool.Length; i++)
             {
-                if (VehiclePool[i] == null)
+                NetVehicle vehicle = VehiclePool[i];
+                int slot = GetVehicleSlot(i);
+                if (vehicle == null || slot < 0)
+                {
+                    _recoverAt[i] = 0f;
+                    continue;
+                }
+
+                bool outside = RocketLeagueManager.IsOutsideField(vehicle.Position, fieldCenter, halfSize);
+                bool stuck = Vector3.Dot(vehicle.transform.up, Vector3.up) < .15f && vehicle.Velocity.sqrMagnitude < 1f;
+                if (!outside && !stuck)
+                {
+                    _recoverAt[i] = 0f;
+                    continue;
+                }
+                if (!outside && _recoverAt[i] <= 0f)
+                    _recoverAt[i] = Time.time + 1.2f;
+                if (!outside && Time.time < _recoverAt[i])
                     continue;
 
-                // Check if already assigned
-                bool assigned = IsVehicleAssigned(i);
-
-                if (!assigned)
-                    return i;
+                SpawnAtClearSpot(vehicle, _playerTeams[slot]);
+                if (vehicle.World != null) vehicle.World._ResetPrediction();
+                _recoverAt[i] = 0f;
             }
-
-            return -1;
         }
 
-        private void AssignVehicleToPlayer(int vehicleIndex, VRCPlayerApi player, int team)
+        private bool FillVacantVehicles()
         {
-            if (VehiclePool == null || vehicleIndex < 0 || vehicleIndex >= VehiclePool.Length)
-                return;
+            if (VehiclePool == null)
+                return false;
 
-            NetVehicle vehicle = VehiclePool[vehicleIndex];
-            if (vehicle == null)
-                return;
-
-            // Hand the network object to the driver. Naming the driver on the vehicle is deliberately NOT
-            // done here: that write only ever ran on the master, so every other client -- including the
-            // driver -- was left with a visible car that had no driver id and therefore never counted as
-            // the local vehicle. ApplyVehicleAssignments derives it from the synced slot table instead.
-            Networking.SetOwner(player, vehicle.gameObject);
-
-            SpawnAtClearSpot(vehicle, team);
-
-            // Show the vehicle from the slot table rather than switching the GameObject on here -- see
-            // ApplyVehicleAssignments for why SetActive is not an option on a synced UdonBehaviour.
-            ApplyVehicleAssignments();
+            bool assignedAny = false;
+            for (int i = 0; i < VehiclePool.Length; i++)
+            {
+                if (VehiclePool[i] == null || IsVehicleAssigned(i))
+                    continue;
+                if (!HandVehicleToWaitingPlayer(i))
+                    break;
+                assignedAny = true;
+            }
+            return assignedAny;
         }
 
         private void ReleaseVehicle(int vehicleIndex)
@@ -747,8 +844,7 @@ namespace RocketLeague
             if (vehicle == null)
                 return;
 
-            // The slot was already cleared by the caller, so the derive pass below sees this index as
-            // unassigned and clears the driver id itself. See AssignVehicleToPlayer.
+            vehicle.AssignDriverOwnership(null);
             ApplyVehicleAssignments();
         }
 
@@ -774,6 +870,9 @@ namespace RocketLeague
         {
             if (VehiclePool == null)
                 return;
+
+            if (_driveModeActive && GetPlayerVehicle(Networking.LocalPlayer) != _driveVehicle)
+                _ReleaseDriveMode();
 
             for (int i = 0; i < VehiclePool.Length; i++)
             {
@@ -801,14 +900,62 @@ namespace RocketLeague
         /// and every click on a button spent its boost. RequestJoinArena switches this on;
         /// RequestLeaveArena switches it off.
         ///
-        /// Deliberately only a gate on input. The player is not immobilised -- the same sticks still walk
-        /// their avatar while they drive -- because freezing them would strand anyone the way out could
-        /// not reach.
+        /// Scenes with a drive console let each player explicitly take and release the controls.
         /// </summary>
         public void SetLocalPlayerInArena(bool inArena)
         {
             _localPlayerInArena = inArena;
+            if (!inArena)
+                _ReleaseDriveMode();
+            RefreshInputGates();
+        }
 
+        public void _ToggleDriveMode()
+        {
+            if (_driveModeActive)
+            {
+                _ReleaseDriveMode();
+                return;
+            }
+
+            VRCPlayerApi local = Networking.LocalPlayer;
+            NetVehicle vehicle = GetPlayerVehicle(local);
+            if (!RequireDriveConsole || !_localPlayerInArena || vehicle == null)
+                return;
+
+            _driveVehicle = vehicle;
+            _driveModeActive = true;
+            local.Immobilize(true);
+            RefreshInputGates();
+        }
+
+        public void _ReleaseDriveMode()
+        {
+            if (!_driveModeActive)
+                return;
+            _driveModeActive = false;
+            _driveVehicle = null;
+            VRCPlayerApi local = Networking.LocalPlayer;
+            if (local != null && local.IsValid())
+                local.Immobilize(false);
+            RefreshInputGates();
+        }
+
+        private void OnDisable()
+        {
+            _ReleaseDriveMode();
+        }
+
+        public void SetRoundLocked(bool locked)
+        {
+            if (_roundLocked == locked)
+                return;
+            _roundLocked = locked;
+            ApplyVehicleAssignments();
+        }
+
+        private void RefreshInputGates()
+        {
             if (VehiclePool == null)
                 return;
 
@@ -840,8 +987,14 @@ namespace RocketLeague
             if (recorder == null)
                 recorder = vehicle.GetComponent<InputRecorder>();
 
-            if (recorder != null)
-                recorder.InputEnabled = _localPlayerInArena;
+            if (recorder == null)
+                return;
+            bool enabled = _localPlayerInArena && (!RequireDriveConsole || (_driveModeActive && _driveVehicle == vehicle));
+            if (recorder.InputEnabled != enabled)
+            {
+                recorder._ClearInput();
+                recorder.InputEnabled = enabled;
+            }
         }
 
         /// <summary>
@@ -911,6 +1064,9 @@ namespace RocketLeague
         private void SetVehicleVisible(NetVehicle vehicle, bool visible)
         {
             GameObject root = vehicle.gameObject;
+            ArenaCarPresentation presentation = vehicle.GetComponent<ArenaCarPresentation>();
+            if (presentation != null)
+                presentation.SetVisible(visible);
 
             Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < renderers.Length; i++)
@@ -926,20 +1082,7 @@ namespace RocketLeague
                     colliders[i].enabled = visible;
             }
 
-            // Park the body while it is unassigned. With its colliders off an unclaimed vehicle would
-            // otherwise fall out of the arena under gravity and be somewhere absurd by the time the next
-            // player claims it. NetPhysics never touches isKinematic itself, so this is ours to own.
-            Rigidbody rb = vehicle.GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                if (!visible)
-                {
-                    rb.velocity = Vector3.zero;
-                    rb.angularVelocity = Vector3.zero;
-                }
-
-                rb.isKinematic = !visible;
-            }
+            vehicle.SetSimulationPaused(!visible || _roundLocked);
         }
 
         /// <summary>
@@ -955,6 +1098,13 @@ namespace RocketLeague
                 _tintBlock = new MaterialPropertyBlock();
 
             Color color = team == 0 ? BlueTeamColor : OrangeTeamColor;
+
+            ArenaCarPresentation presentation = vehicle.GetComponent<ArenaCarPresentation>();
+            if (presentation != null)
+            {
+                presentation.SetPaint(color);
+                return;
+            }
 
             Renderer[] renderers = vehicle.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < renderers.Length; i++)
@@ -985,39 +1135,38 @@ namespace RocketLeague
         }
 
         /// <summary>
-        /// Manually set a player's team.
+        /// Manually set a player's team. A waiting player's choice takes effect when they get a car.
         /// </summary>
         public void SetPlayerTeam(VRCPlayerApi player, int team)
         {
-            if (player == null || !player.IsValid())
+            if (player == null || !player.IsValid() || (team != 0 && team != 1))
                 return;
 
             if (!EnsureOwnership())
                 return;
 
             int slot = FindSlot(player.playerId);
-            if (slot < 0)
+            if (slot < 0 || !SetTeamForSlot(slot, team))
                 return;
-
-            int oldTeam = _playerTeams[slot];
-            if (oldTeam == team)
-                return;
-
-            // Update counts
-            if (oldTeam == 0)
-                _bluePlayerCount = Mathf.Max(0, _bluePlayerCount - 1);
-            else if (oldTeam == 1)
-                _orangePlayerCount = Mathf.Max(0, _orangePlayerCount - 1);
-
-            _playerTeams[slot] = team;
-
-            if (team == 0)
-                _bluePlayerCount++;
-            else if (team == 1)
-                _orangePlayerCount++;
 
             ApplyVehicleAssignments();
             RequestSerialization();
+        }
+
+        private bool SetTeamForSlot(int slot, int team)
+        {
+            int oldTeam = _playerTeams[slot];
+            if (oldTeam == team)
+                return false;
+
+            _playerTeams[slot] = team;
+            if (_playerVehicleIndices[slot] >= 0)
+            {
+                AdjustTeamCount(oldTeam, -1);
+                AdjustTeamCount(team, 1);
+            }
+
+            return true;
         }
     }
 }

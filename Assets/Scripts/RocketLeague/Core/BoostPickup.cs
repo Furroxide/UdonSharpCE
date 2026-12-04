@@ -23,6 +23,7 @@ namespace RocketLeague
 
         [Tooltip("Is this a large (full boost) pad?")]
         public bool IsLargePad;
+        public RocketLeagueManager Manager;
 
         [Header("Visuals")]
         public GameObject ActiveVisual;
@@ -49,20 +50,17 @@ namespace RocketLeague
         private Vector3 _basePosition;
         private bool _localAvailable = true;
         private bool _serializationRetryPending;
+        private bool _receivedAvailability;
+        private bool IsCollectionAuthority => Manager != null && Manager.PhysicsWorld != null
+            ? Manager.PhysicsWorld.IsAuthority
+            : Networking.IsMaster;
 
         private void Start()
         {
             if (ActiveVisual != null)
                 _basePosition = ActiveVisual.transform.localPosition;
 
-            // Large pads give full boost and have longer respawn
-            if (IsLargePad)
-            {
-                BoostAmount = 2f; // Full 2 seconds of boost
-                RespawnTime = 10f;
-            }
-
-            EnsureMasterOwnership();
+            EnsureOwnership();
             ApplyAvailability();
         }
 
@@ -77,8 +75,7 @@ namespace RocketLeague
 
         private void Update()
         {
-            // Only master handles respawn timer
-            if (Networking.IsMaster && !_isAvailable && EnsureMasterOwnership())
+            if (!_isAvailable && EnsureOwnership())
             {
                 // Compare against the shared deadline rather than counting down a local float. Every
                 // client can already see when the pad is due back, so no per-frame traffic is needed.
@@ -86,8 +83,8 @@ namespace RocketLeague
                 {
                     _isAvailable = true;
                     _respawnServerTime = 0d;
+                    ApplyAvailability();
                     RequestBoostSerialization();
-                    SendCustomNetworkEvent(VRC.Udon.Common.Interfaces.NetworkEventTarget.All, nameof(OnRespawnRemote));
                 }
             }
 
@@ -105,14 +102,17 @@ namespace RocketLeague
 
         private void OnTriggerEnter(Collider other)
         {
-            if (other == null || !_isAvailable)
-                return;
+            TryCollect(other);
+        }
 
-            // Only master handles collection
-            if (!Networking.IsMaster)
-                return;
+        private void OnTriggerStay(Collider other)
+        {
+            TryCollect(other);
+        }
 
-            if (!EnsureMasterOwnership())
+        private void TryCollect(Collider other)
+        {
+            if (other == null || !_isAvailable || (Manager != null && !Manager.AllowsDriving) || !EnsureOwnership())
                 return;
 
             // Check if it's a vehicle
@@ -123,7 +123,7 @@ namespace RocketLeague
                 vehicle = other.GetComponentInParent<NetVehicle>();
             }
 
-            if (vehicle == null)
+            if (vehicle == null || vehicle.OwnerPlayerId <= 0 || vehicle.BoostAmount >= .995f)
                 return;
 
             // Collect the boost
@@ -136,31 +136,23 @@ namespace RocketLeague
                 return;
 
             _isAvailable = false;
-            _respawnServerTime = Networking.GetServerTimeInSeconds() + RespawnTime;
+            _respawnServerTime = Networking.GetServerTimeInSeconds() + Mathf.Max(.2f, RespawnTime);
 
             // Give boost to vehicle
-            vehicle.AddBoost(BoostAmount);
+            vehicle.AddBoost(IsLargePad ? vehicle.MaxBoostSeconds : BoostAmount);
 
+            ApplyAvailability();
+            PlayCollection();
             RequestBoostSerialization();
-            SendCustomNetworkEvent(VRC.Udon.Common.Interfaces.NetworkEventTarget.All, nameof(OnCollectRemote));
         }
 
-        public void OnCollectRemote()
+        private void PlayCollection()
         {
-            _localAvailable = false;
-            UpdateVisuals();
-
             if (CollectEffect != null)
                 CollectEffect.Play();
 
             if (CollectSound != null)
                 CollectSound.Play();
-        }
-
-        public void OnRespawnRemote()
-        {
-            _localAvailable = true;
-            UpdateVisuals();
         }
 
         private void UpdateVisuals()
@@ -174,7 +166,10 @@ namespace RocketLeague
 
         public override void OnDeserialization()
         {
+            bool collected = _receivedAvailability && _localAvailable && !_isAvailable;
             ApplyAvailability();
+            _receivedAvailability = true;
+            if (collected) PlayCollection();
         }
 
         /// <summary>
@@ -202,7 +197,7 @@ namespace RocketLeague
         public override void OnMasterTransferred(VRCPlayerApi newMaster)
         {
             if (Utilities.IsValid(newMaster) && newMaster.isLocal)
-                EnsureMasterOwnership();
+                EnsureOwnership();
         }
 
         public void _CE_RetryBoostSerialization()
@@ -211,9 +206,9 @@ namespace RocketLeague
             RequestBoostSerialization();
         }
 
-        private bool EnsureMasterOwnership()
+        private bool EnsureOwnership()
         {
-            if (!Networking.IsMaster)
+            if (!IsCollectionAuthority)
                 return false;
 
             VRCPlayerApi localPlayer = Networking.LocalPlayer;
@@ -258,4 +253,3 @@ namespace RocketLeague
         }
     }
 }
-

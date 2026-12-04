@@ -15,17 +15,9 @@ namespace UdonSharp.CE.NetPhysics
         [Header("NetPhysics")]
         public NetPhysicsWorld World;
 
-        // How state packets name this entity, so every client has to give it the same id. Set it to pin
-        // the id by hand; leave it at -1 and the world numbers the entity itself.
-        //
-        // Automatic ids follow the scene hierarchy: entities are ordered by sibling index from the scene
-        // root down, an ancestor before its descendants, and numbered from 0 in that order, stepping over
-        // every id an entity has pinned. The world renumbers whenever an entity registers or leaves, so
-        // the result depends only on which entities are registered, never on the order their Start ran
-        // in. It used to depend on exactly that -- each entity took the lowest free id as it registered --
-        // so two clients that started the ball and a car in a different order swapped their ids and
-        // applied each other's packets to the wrong bodies. An entity sharing a GameObject with another,
-        // or one that is reparented or reordered at runtime, needs a pinned id.
+        public const int MaxEntityId = ushort.MaxValue - 1;
+
+        [Tooltip("Leave at -1 for automatic IDs on scene children. Use a unique ID from 0 to 65534 for late or independently spawned entities.")]
         [SerializeField] private int _entityId = -1;
 
         // The id the world assigned while _entityId is -1; -1 until it has.
@@ -34,6 +26,7 @@ namespace UdonSharp.CE.NetPhysics
         // interest manager. It stays so existing scenes and prefabs keep their serialized value.
         [SerializeField] private bool _alwaysRelevant;
         [SerializeField] private Rigidbody _rb;
+        private CollisionDetectionMode _resumeCollisionMode;
 
         [Header("Correction")]
         [Tooltip("Correction in metres above which the entity is moved at once instead of eased in.")]
@@ -104,7 +97,7 @@ namespace UdonSharp.CE.NetPhysics
             get => _rb != null ? _rb.velocity : Vector3.zero;
             set
             {
-                if (_rb != null)
+                if (_rb != null && !_rb.isKinematic)
                     _rb.velocity = value;
             }
         }
@@ -114,7 +107,7 @@ namespace UdonSharp.CE.NetPhysics
             get => _rb != null ? _rb.angularVelocity : Vector3.zero;
             set
             {
-                if (_rb != null)
+                if (_rb != null && !_rb.isKinematic)
                     _rb.angularVelocity = value;
             }
         }
@@ -157,8 +150,54 @@ namespace UdonSharp.CE.NetPhysics
             if (_rb == null)
                 _rb = GetComponent<Rigidbody>();
 
-            if (World != null)
+            if (ResolveWorld() != null)
                 World.RegisterEntity(this);
+        }
+
+        /// <summary>Finds the nearest world for entities without an explicit assignment.</summary>
+        public NetPhysicsWorld ResolveWorld()
+        {
+            if (World == null)
+                World = GetComponentInParent<NetPhysicsWorld>(true);
+            return World;
+        }
+
+        /// <summary>Places this body at a new pose and clears accumulated correction and velocity.</summary>
+        public void Teleport(Vector3 position, Quaternion rotation)
+        {
+            Position = position;
+            Rotation = rotation;
+            if (_rb != null && !_rb.isKinematic)
+            {
+                _rb.velocity = Vector3.zero;
+                _rb.angularVelocity = Vector3.zero;
+            }
+        }
+
+        /// <summary>Freezes or releases a body while preserving its dynamic collision detection mode.</summary>
+        public void SetSimulationPaused(bool paused)
+        {
+            if (_rb == null)
+                _rb = GetComponent<Rigidbody>();
+            if (_rb == null || _rb.isKinematic == paused)
+                return;
+
+            if (paused)
+            {
+                _rb.velocity = Vector3.zero;
+                _rb.angularVelocity = Vector3.zero;
+                _resumeCollisionMode = _rb.collisionDetectionMode;
+                if (_resumeCollisionMode == CollisionDetectionMode.Continuous ||
+                    _resumeCollisionMode == CollisionDetectionMode.ContinuousDynamic)
+                    _rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+                _rb.isKinematic = true;
+                return;
+            }
+
+            _rb.isKinematic = false;
+            if (_resumeCollisionMode == CollisionDetectionMode.Continuous ||
+                _resumeCollisionMode == CollisionDetectionMode.ContinuousDynamic)
+                _rb.collisionDetectionMode = _resumeCollisionMode;
         }
 
         protected virtual void OnDestroy()

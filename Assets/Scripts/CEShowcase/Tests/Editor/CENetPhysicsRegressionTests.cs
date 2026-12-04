@@ -162,7 +162,7 @@ namespace CEShowcase.Tests.Editor
         }
 
         [Test]
-        public void EntityIds_ALateRegistrationRenumbersToTheSameResult_AndDropsStaleHistory()
+        public void EntityIds_ALateRegistrationPreservesExistingIdsAndHistory()
         {
             NetPhysicsWorld world = CreateComponent<NetPhysicsWorld>("LateIdsWorld");
             world.AutoSimulate = false;
@@ -179,12 +179,52 @@ namespace CEShowcase.Tests.Editor
             Assert.That(new[] { a.EntityId, b.EntityId }, Is.EqualTo(new[] { 0, 1 }));
             Assert.That(world.GetHistory().Count, Is.EqualTo(1));
 
-            // C starts late on this client. It still ends up where it would have been had it started
-            // with the others, and B moves to make room -- so frames recorded under B's old id go.
             world.RegisterEntity(c);
-            Assert.That(world.GetEntity(1), Is.SameAs(c));
-            Assert.That(new[] { a.EntityId, c.EntityId, b.EntityId }, Is.EqualTo(new[] { 0, 1, 2 }));
-            Assert.That(world.GetHistory().Count, Is.EqualTo(0));
+            Assert.That(world.GetEntity(1), Is.SameAs(b));
+            Assert.That(new[] { a.EntityId, c.EntityId, b.EntityId }, Is.EqualTo(new[] { 0, 2, 1 }));
+            Assert.That(world.GetHistory().Count, Is.EqualTo(1));
+            world.UnregisterEntity(b);
+            NetBall d = CreateChildEntity(root.transform, "D");
+            world.RegisterEntity(d);
+            Assert.That(world.GetEntity(3), Is.SameAs(d));
+        }
+
+        [Test]
+        public void World_DiscoversInactiveEntitiesAndRespectsNestedWorlds()
+        {
+            NetPhysicsWorld world = CreateComponent<NetPhysicsWorld>("OuterWorld");
+            NetPhysicsWorld nested = CreateComponent<NetPhysicsWorld>("NestedWorld");
+            nested.transform.SetParent(world.transform);
+            NetBall ball = CreateChildEntity(world.transform, "InactiveBall");
+            ball.gameObject.SetActive(false);
+            NetBall nestedBall = CreateChildEntity(nested.transform, "OtherBall");
+
+            InvokePrivate(world, "Start");
+            InvokePrivate(nested, "Start");
+
+            Assert.That(ball.World, Is.SameAs(world));
+            Assert.That(nestedBall.World, Is.SameAs(nested));
+            Assert.That(world.GetEntity(0), Is.SameAs(ball));
+            Assert.That(nested.GetEntity(0), Is.SameAs(nestedBall));
+        }
+
+        [Test]
+        public void ServerFrame_StaysContiguousAtTheSignedMillisecondBoundary()
+        {
+            var toFrame = typeof(NetPhysicsWorld).GetMethod("ServerFrameFromMilliseconds", BindingFlags.Static | BindingFlags.NonPublic);
+            int before = (int)toFrame.Invoke(null, new object[] { int.MaxValue - 499, 60 });
+            int after = (int)toFrame.Invoke(null, new object[] { int.MinValue + 500, 60 });
+            Assert.That(after - before, Is.EqualTo(60));
+        }
+
+        [Test]
+        public void World_RaisesTheTickCapToKeepUpWithPhysics()
+        {
+            NetPhysicsWorld world = CreateComponent<NetPhysicsWorld>("HighRateWorld");
+            world.TickRate = 300;
+            world.MaxTicksPerFrame = 2;
+            Assert.That(world.EffectiveTickCap, Is.GreaterThanOrEqualTo(Mathf.CeilToInt(300 * Time.fixedDeltaTime)));
+            Assert.That(world.EffectiveTickRate, Is.EqualTo(300));
         }
 
         // ------------------------------------------------------------------------------------------
@@ -455,6 +495,141 @@ namespace CEShowcase.Tests.Editor
             Assert.That(buffer.DequeueInput(-1).Throttle, Is.EqualTo(0));
             Assert.That(buffer.DequeueInput(500).FrameNumber, Is.EqualTo(0));
             Assert.That(buffer.ConsumeInput(-1, 10).Throttle, Is.EqualTo(0));
+        }
+
+        [Test]
+        public void InputBuffer_DeduplicatesAtCapacityAndDropsExpiredControls()
+        {
+            var buffer = new InputBuffer(2, 3) { Mode = ThrottleMode.Upstream, MaxInputAgeFrames = 8 };
+            for (int i = 10; i <= 12; i++)
+                buffer.EnqueueInput(4, new InputFrame { FrameNumber = i, Throttle = 100 });
+            buffer.EnqueueInput(4, new InputFrame { FrameNumber = 12, Throttle = 120 });
+            Assert.That(buffer.GetBufferSize(4), Is.EqualTo(3));
+            Assert.That(buffer.ConsumeInput(4, 13).FrameNumber, Is.EqualTo(10));
+            Assert.That(buffer.ConsumeInput(4, 22).Throttle, Is.Zero);
+            Assert.That(buffer.GetInputLag(4), Is.EqualTo(-1));
+        }
+
+        [Test]
+        public void InputBuffer_CatchUpKeepsBothJumpEdgesAndDodgeDirection()
+        {
+            var buffer = new InputBuffer { TargetBufferSize = 1 };
+            buffer.EnqueueInput(4, new InputFrame { FrameNumber = 20, Buttons = InputFrame.BUTTON_JUMP });
+            buffer.EnqueueInput(4, new InputFrame { FrameNumber = 21 });
+            buffer.EnqueueInput(4, new InputFrame { FrameNumber = 22, Buttons = InputFrame.BUTTON_JUMP | InputFrame.BUTTON_DODGE, DodgeX = 93 });
+            for (int i = 23; i <= 27; i++)
+                buffer.EnqueueInput(4, new InputFrame { FrameNumber = i });
+
+            Assert.That(buffer.ConsumeInput(4, 27).Buttons, Is.EqualTo(InputFrame.BUTTON_JUMP));
+            Assert.That(buffer.ConsumeInput(4, 28).Buttons, Is.Zero);
+            InputFrame applied = buffer.ConsumeInput(4, 29);
+            Assert.That(applied.FrameNumber, Is.EqualTo(22));
+            Assert.That(applied.IsDodging, Is.True);
+            Assert.That(applied.DodgeX, Is.EqualTo(93));
+        }
+
+        [Test]
+        public void World_DropsPreKickoffAndMalformedInput()
+        {
+            NetPhysicsWorld world = CreateComponent<NetPhysicsWorld>("KickoffWorld");
+            InvokePrivate(world, "Start");
+            SetField(world, "_currentFrame", 400);
+            world.SetControlsLocked(true);
+            world.SetControlsLocked(false);
+            var predictor = GetField<InputPredictor>(world, "_inputPredictor");
+
+            world.ReceiveInput(4, new byte[] { 1, 0 });
+            world.ReceiveInput(4, InputPacket(new InputFrame { FrameNumber = 399, Throttle = 127 }));
+            world.ReceiveInput(4, InputPacket(new InputFrame { FrameNumber = 430, Throttle = 127 }));
+            Assert.That(predictor.Predict(4, 400, Time.time).Throttle, Is.Zero);
+            world.ReceiveInput(4, InputPacket(new InputFrame { FrameNumber = 400, Throttle = 64 }));
+            Assert.That(predictor.Predict(4, 400, Time.time).Throttle, Is.EqualTo(64));
+            world._ResetPrediction();
+            Assert.That(predictor.Predict(4, 400, Time.time).Throttle, Is.Zero);
+        }
+
+        private static byte[] InputPacket(InputFrame frame)
+        {
+            var packet = new byte[1 + InputFrame.NetworkSizeBytes];
+            packet[0] = 1;
+            int offset = 1;
+            frame.WriteNetworkBytes(packet, ref offset);
+            return packet;
+        }
+
+        [Test]
+        public void Prediction_IgnoresOldPacketsAndReconcilesPureSpin()
+        {
+            var predictor = new InputPredictor();
+            predictor.UpdateLastKnown(7, new InputFrame { FrameNumber = 10, Throttle = 100 }, 1f);
+            predictor.UpdateLastKnown(7, new InputFrame { FrameNumber = 9, Throttle = 20 }, 1.1f);
+            Assert.That(predictor.Predict(7, 16, 1.1f).Throttle, Is.EqualTo(100));
+            Assert.That(predictor.Predict(7, 55, 1.7f).Throttle, Is.Zero);
+
+            var correction = new RollbackManager();
+            var local = Snapshot(20, 1, Vector3.zero, Vector3.zero);
+            var server = Snapshot(20, 1, Vector3.zero, Vector3.zero);
+            server.Rotations[0] = Quaternion.Euler(0, 50, 0);
+            server.AngularVelocities[0] = new Vector3(0, 3f, 0);
+            Assert.That(correction.CalculateCorrection(server, 0, local, 0, 0f), Is.True);
+            Assert.That(correction.PositionDelta, Is.EqualTo(Vector3.zero));
+            Assert.That(Quaternion.Angle(Quaternion.identity, correction.RotationDelta), Is.EqualTo(50).Within(.01f));
+            Assert.That(correction.AngularVelocityDelta.y, Is.EqualTo(3f));
+        }
+
+        [Test]
+        public void EntityPause_PreservesContinuousCollisionDetection()
+        {
+            NetBall ball = CreateComponent<NetBall>("KickoffBall");
+            Rigidbody body = ball.gameObject.AddComponent<Rigidbody>();
+            body.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            body.velocity = Vector3.one;
+            ball.SetSimulationPaused(true);
+            Assert.That(body.isKinematic, Is.True);
+            Assert.That(body.collisionDetectionMode, Is.EqualTo(CollisionDetectionMode.ContinuousSpeculative));
+            ball.SetSimulationPaused(false);
+            Assert.That(body.isKinematic, Is.False);
+            Assert.That(body.collisionDetectionMode, Is.EqualTo(CollisionDetectionMode.ContinuousDynamic));
+            Assert.That(body.velocity, Is.EqualTo(Vector3.zero));
+        }
+
+        [Test]
+        public void VehiclePreset_AppliesWorldSizeAndHandlingToScaledPrefab()
+        {
+            NetVehicle vehicle = CreateShippedCar(FixtureOrigin + Vector3.up);
+            var preset = ScriptableObject.CreateInstance<VehiclePreset>();
+            try
+            {
+                preset.CollisionSize = new Vector3(1.9f, .65f, 3.6f);
+                preset.MaxSpeed = 34f;
+                preset.TurnRadius = 7f;
+                vehicle.Preset = preset;
+
+                Physics.SyncTransforms();
+                Vector3 size = vehicle.GetComponent<BoxCollider>().bounds.size;
+                Assert.That(Vector3.Distance(size, preset.CollisionSize), Is.LessThan(.002f));
+                Assert.That(vehicle.MaxDriveSpeed, Is.EqualTo(34f));
+                Assert.That(vehicle.GroundTurnRadius, Is.EqualTo(7f));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(preset);
+            }
+        }
+
+        [Test]
+        public void VehicleHandoff_RefillsASeatWhenItsPreviousDriverReturns()
+        {
+            NetVehicle vehicle = CreateShippedCar(FixtureOrigin + Vector3.up);
+            SetField(vehicle, "_lastSentOwnerPlayerId", 2);
+            SetField(vehicle, "_ownerPlayerId", 3);
+            SetField(vehicle, "_boostRemaining", .1f);
+
+            InvokePrivate(vehicle, "LatchDriverId", 2);
+
+            Assert.That(vehicle.OwnerPlayerId, Is.EqualTo(2));
+            Assert.That(vehicle.BoostAmount, Is.EqualTo(1f));
+            Assert.That(GetField<bool>(vehicle, "_driverResetPending"), Is.True);
         }
 
         [Test]

@@ -1,0 +1,12 @@
+Vector Cup audio cues
+
+Interface Sounds by Kenney
+License: Creative Commons CC0 1.0 Universal
+https://creativecommons.org/publicdomain/zero/1.0/
+https://kenney.nl/assets/interface-sounds
+https://opengameart.org/content/interface-sounds
+
+Goal.ogg       confirmation_002.ogg
+Countdown.ogg  bong_001.ogg
+Play.ogg       confirmation_001.ogg
+Charge.ogg     select_005.ogg

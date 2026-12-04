@@ -38,6 +38,10 @@ namespace UdonSharp.CE.NetPhysics
         public float MaxBrake = 3000f;
         [Tooltip("Scales the steering torque: full lock applies ten times this, in newton-metres.")]
         public float MaxSteering = 45f;
+        [Tooltip("Ground speed target under throttle, in metres per second. Zero leaves throttle uncapped.")]
+        public float MaxDriveSpeed;
+        [Tooltip("Full-lock turn radius at low speed, in metres. Zero uses the steering torque settings.")]
+        public float GroundTurnRadius;
         [Tooltip("Boost force in newtons.")]
         public float MaxBoost = 5000f;
         [Tooltip("Jump impulse in newton-seconds.")]
@@ -59,6 +63,8 @@ namespace UdonSharp.CE.NetPhysics
         public float StabilityDownForce = 100f;
         [Tooltip("How far below the underside of the collider the ground may be for the car to count as grounded, in metres.")]
         public float GroundedThreshold = 0.2f;
+        [Tooltip("Maximum braking acceleration on the ground, in metres per second squared.")]
+        public float HandbrakeDeceleration = 8f;
 
         [Header("Boost")]
         public float MaxBoostSeconds = 2f;
@@ -113,6 +119,8 @@ namespace UdonSharp.CE.NetPhysics
         // to survive arriving first.
         private int _pendingDriverId = -1;
         private bool _hasPendingDriverId;
+        private bool _driverResetPending;
+        private int _lastAppliedDriverId = -1;
 
         // Simulated time this TickInput call is allowed to integrate. Zero for a frame already integrated.
         private int _lastIntegratedFrame;
@@ -126,7 +134,7 @@ namespace UdonSharp.CE.NetPhysics
         // Where the ground ray starts, in local space, and how far it has to travel just to get out of
         // the vehicle's own collider. See RefreshGroundProbe.
         private Vector3 _groundProbeCenter;
-        private float _groundProbeHalfHeight;
+        private Vector3 _groundProbeHalfExtents;
         private bool _groundProbeReady;
 
         // Jump/Dodge state
@@ -184,6 +192,7 @@ namespace UdonSharp.CE.NetPhysics
         public InputRecorder Recorder => _recorder;
 
         public bool IsGrounded => _isGrounded;
+        public bool IsBoosting => _boostThrust > 0f;
         public int GroundedWheelCount => _groundedWheelCount;
         public float BoostAmount => MaxBoostSeconds > 0f ? Mathf.Clamp01(_boostRemaining / MaxBoostSeconds) : 0f;
         public bool CanJump => _isGrounded || (_hasDoubleJump && _jumpTimer < DoubleJumpWindow);
@@ -216,6 +225,7 @@ namespace UdonSharp.CE.NetPhysics
             // follow the driver's dodge. Where nothing has arrived the flags are clear, so this still
             // starts the car with neither.
             ApplyAirStateFlags();
+            RefreshDriverInput();
 
             _lastStateSendTime = Time.time;
             if (_preset != null)
@@ -276,6 +286,7 @@ namespace UdonSharp.CE.NetPhysics
             // here: nothing derives a second local copy from it, so the field being overwritten by the
             // owner's value is the whole of its reconciliation.
             ApplyAirStateFlags();
+            RefreshDriverInput();
         }
 
         /// <summary>
@@ -343,7 +354,7 @@ namespace UdonSharp.CE.NetPhysics
         [NetworkCallable(10)]
         public void GrantBoost(float amount)
         {
-            if (amount <= 0f || !Networking.IsOwner(gameObject))
+            if (amount <= 0f || !Networking.IsOwner(gameObject) || !IsAuthorityCaller())
                 return;
 
             ApplyBoostGrant(amount);
@@ -373,33 +384,72 @@ namespace UdonSharp.CE.NetPhysics
         /// </remarks>
         public void ResetVehicle()
         {
+            if (!IsAuthorityCaller())
+                return;
             if (Networking.IsOwner(gameObject))
             {
-                ApplyVehicleReset();
+                ResetVehicleState();
                 return;
             }
 
+            ResetDriveResources();
             SendCustomNetworkEvent(NetworkEventTarget.Owner, nameof(ApplyVehicleReset));
         }
 
         /// <summary>
         /// Network entry point for <see cref="ResetVehicle"/>. Runs on the owner.
         /// </summary>
+        [NetworkCallable(5)]
         public void ApplyVehicleReset()
         {
-            if (!Networking.IsOwner(gameObject))
+            if (!Networking.IsOwner(gameObject) || !IsAuthorityCaller())
                 return;
+            ResetVehicleState();
+        }
 
+        private void ResetVehicleState()
+        {
+            ResetDriveResources();
+            MarkStatePublished(PackAirState());
+            RequestSerialization();
+        }
+
+        /// <summary>Apply a respawn from shared match state on each client. The vehicle owner publishes it.</summary>
+        public void _ApplySharedRespawn()
+        {
+            if (Networking.IsOwner(gameObject))
+                ResetVehicleState();
+            else
+                ResetDriveResources();
+        }
+
+        private void ResetDriveResources()
+        {
             _boostRemaining = MaxBoostSeconds;
             _hasDoubleJump = false;
             _jumpTimer = 0f;
             _dodgeUsed = false;
             _isGrounded = false;
-            _jumpHeldLastFrame = false;
             _takingOff = false;
+            ClearControlState(false);
+        }
 
-            MarkStatePublished(PackAirState());
-            RequestSerialization();
+        /// <summary>Assigns the driver and transfers vehicle ownership from the simulation authority.</summary>
+        /// <remarks>Pass null to release the seat and return ownership to the authority.</remarks>
+        public bool AssignDriverOwnership(VRCPlayerApi player)
+        {
+            // An authorized roster owner may call this while processing a player's seat request.
+            if (!(World != null ? World.IsAuthority : Networking.IsMaster))
+                return false;
+            VRCPlayerApi owner = player != null && player.IsValid() ? player : Networking.LocalPlayer;
+            if (owner == null || !owner.IsValid())
+                return false;
+            if (!Networking.IsOwner(owner, gameObject))
+                Networking.SetOwner(owner, gameObject);
+            if (!Networking.IsOwner(owner, gameObject))
+                return false;
+            SetOwner(player);
+            return true;
         }
 
         /// <summary>
@@ -433,7 +483,7 @@ namespace UdonSharp.CE.NetPhysics
             // Only the master originates an assignment. A client mirroring a decision it was told about
             // -- which is what a spawner replaying its synced slot table on every client is doing --
             // must not rebroadcast it, or one assignment becomes one event per player per player.
-            if (Networking.IsMaster)
+            if (World != null ? World.IsAuthority : Networking.IsMaster)
                 SendCustomNetworkEvent(NetworkEventTarget.All, nameof(AssignDriver), driverId);
         }
 
@@ -445,8 +495,7 @@ namespace UdonSharp.CE.NetPhysics
         {
             // CallingPlayer is null for a local call and the sender otherwise. Assignments come from the
             // master; accepting one from anybody else would let any client put any player in any car.
-            VRCPlayerApi caller = NetworkCalling.CallingPlayer;
-            if (caller != null && caller.IsValid() && !caller.isMaster)
+            if (!IsAuthorityCaller())
                 return;
 
             LatchDriverId(driverId);
@@ -458,6 +507,7 @@ namespace UdonSharp.CE.NetPhysics
         /// </summary>
         private void LatchDriverId(int driverId)
         {
+            bool changed = _ownerPlayerId != driverId;
             _pendingDriverId = driverId;
             _hasPendingDriverId = true;
 
@@ -468,6 +518,51 @@ namespace UdonSharp.CE.NetPhysics
             // re-sends it from the owner, which is what the copies converge on -- apply locally, owner
             // reconciles, which is what the field's Predicted declaration says.
             _ownerPlayerId = driverId;
+            RefreshDriverInput();
+            if (changed)
+            {
+                _driverResetPending = true;
+                ResetDriveResources();
+            }
+        }
+
+        private bool IsAuthorityCaller()
+        {
+            if (!NetworkCalling.InNetworkCall)
+                return true;
+            VRCPlayerApi caller = NetworkCalling.CallingPlayer;
+            if (caller == null || !caller.IsValid())
+                return false;
+            return World != null ? Networking.IsOwner(caller, World.gameObject) : caller.isMaster;
+        }
+
+        private void RefreshDriverInput()
+        {
+            if (_lastAppliedDriverId == _ownerPlayerId)
+                return;
+
+            if (World != null)
+            {
+                World.ClearPlayerInput(_lastAppliedDriverId);
+                World.ClearPlayerInput(_ownerPlayerId);
+            }
+            _lastAppliedDriverId = _ownerPlayerId;
+            ClearControlState(true);
+        }
+
+        internal void ClearControlState(bool driverChanged)
+        {
+            if (_forceInput != null)
+                _forceInput.CopyFrom(null);
+            _boostThrust = 0f;
+            _jumpHeldLastFrame = false;
+            _hasIntegratedFrame = false;
+            if (_recorder == null)
+                return;
+            if (driverChanged)
+                _recorder._ClearInput();
+            else
+                _recorder.ClearPacketHistory();
         }
 
         /// <summary>
@@ -481,6 +576,9 @@ namespace UdonSharp.CE.NetPhysics
 
             _hasPendingDriverId = false;
             _ownerPlayerId = _pendingDriverId;
+            if (_driverResetPending)
+                ResetDriveResources();
+            _driverResetPending = false;
 
             MarkStatePublished(PackAirState());
             RequestSerialization();
@@ -541,7 +639,7 @@ namespace UdonSharp.CE.NetPhysics
                 input = InputFrame.Empty;
 
             Rigidbody rb = RigidbodyComponent;
-            if (rb == null)
+            if (rb == null || rb.isKinematic)
                 return;
 
             BeginSimulationStep();
@@ -612,16 +710,20 @@ namespace UdonSharp.CE.NetPhysics
         public void ApplyForces()
         {
             Rigidbody rb = RigidbodyComponent;
-            if (rb == null)
+            if (rb == null || rb.isKinematic)
                 return;
 
             if (_forceInput != null)
             {
                 if (_isGrounded)
                 {
-                    ApplyThrottle(rb, _forceInput.Throttle / 127f);
+                    bool braking = (_forceInput.Buttons & InputFrame.BUTTON_HANDBRAKE) != 0;
+                    if (braking)
+                        ApplyHandbrake(rb);
+                    else
+                        ApplyThrottle(rb, _forceInput.Throttle / 127f);
                     ApplySteering(rb, _forceInput.Steering / 127f);
-                    ApplyLateralFriction(rb);
+                    ApplyLateralFriction(rb, braking);
                     ApplyStabilityForces(rb);
                 }
                 else
@@ -653,7 +755,7 @@ namespace UdonSharp.CE.NetPhysics
         private void BeginSimulationStep()
         {
             int frame = World != null ? World.CurrentFrame : _lastIntegratedFrame + 1;
-            float tickDelta = World != null && World.TickRate > 0 ? 1f / World.TickRate : Time.fixedDeltaTime;
+            float tickDelta = World != null ? 1f / World.EffectiveTickRate : Time.fixedDeltaTime;
 
             if (!_hasIntegratedFrame)
             {
@@ -687,7 +789,7 @@ namespace UdonSharp.CE.NetPhysics
             // A frame gap this side of the resync threshold is a stall the world already capped when it
             // decided how many ticks to run; capping here the same way keeps a hitch from draining a
             // full tank in one step.
-            int maxSteps = World != null ? Mathf.Max(1, World.MaxTicksPerFrame) : 4;
+            int maxSteps = World != null ? World.EffectiveTickCap : 4;
             if (steps > maxSteps)
                 steps = maxSteps;
 
@@ -718,6 +820,12 @@ namespace UdonSharp.CE.NetPhysics
                 forceMagnitude = curve * MaxBrake * throttle;
             }
 
+            if (MaxDriveSpeed > 0f)
+            {
+                float speedInDriveDirection = forwardSpeed * Mathf.Sign(throttle);
+                float headroom = (MaxDriveSpeed - speedInDriveDirection) / Mathf.Max(.1f, MaxDriveSpeed * .15f);
+                forceMagnitude *= Mathf.Clamp01(headroom);
+            }
             rb.AddForce(transform.forward * forceMagnitude, ForceMode.Force);
         }
 
@@ -734,12 +842,30 @@ namespace UdonSharp.CE.NetPhysics
                 ? SteeringCurve.Evaluate(speed)
                 : 1f;
 
+            float direction = Vector3.Dot(rb.velocity, transform.forward) < -.25f ? -1f : 1f;
+            if (GroundTurnRadius > 0f)
+            {
+                float requestedYaw = Mathf.Min(3f, speed / Mathf.Max(.25f, GroundTurnRadius)) * curve * steering * direction;
+                float yawError = requestedYaw - Vector3.Dot(rb.angularVelocity, _groundNormal);
+                rb.AddTorque(_groundNormal * Mathf.Clamp(yawError * 7f, -16f, 16f), ForceMode.Acceleration);
+                return;
+            }
+
             float maxAngle = curve * MaxSteering;
             float yawTorque = steering * maxAngle * 10f;
-            rb.AddTorque(transform.up * yawTorque, ForceMode.Force);
+            rb.AddTorque(_groundNormal * (yawTorque * direction), ForceMode.Force);
         }
 
-        private void ApplyLateralFriction(Rigidbody rb)
+        private void ApplyHandbrake(Rigidbody rb)
+        {
+            Vector3 forward = Vector3.ProjectOnPlane(transform.forward, _groundNormal).normalized;
+            float speed = Vector3.Dot(rb.velocity, forward);
+            float maxDelta = Mathf.Max(0f, HandbrakeDeceleration) * Time.fixedDeltaTime;
+            float delta = Mathf.Clamp(speed, -maxDelta, maxDelta);
+            rb.AddForce(-forward * delta, ForceMode.VelocityChange);
+        }
+
+        private void ApplyLateralFriction(Rigidbody rb, bool braking)
         {
             Vector3 localVel = transform.InverseTransformDirection(rb.velocity);
             float sideSpeed = Mathf.Abs(localVel.x);
@@ -753,28 +879,18 @@ namespace UdonSharp.CE.NetPhysics
                 ? LateralFrictionCurve.Evaluate(ratio)
                 : 0.8f;
 
+            float grip = Mathf.Max(0f, friction) * (braking ? 16f : 50f);
             Vector3 sideVelocity = transform.right * localVel.x;
-            Vector3 frictionForce = -sideVelocity * friction * 50f;
+            Vector3 frictionForce = -sideVelocity * Mathf.Min(grip, 1f / Mathf.Max(.001f, Time.fixedDeltaTime));
             rb.AddForce(frictionForce, ForceMode.Acceleration);
         }
 
         private void ApplyStabilityForces(Rigidbody rb)
         {
-            if (_groundedWheelCount == 4)
-                return;
-
-            if (_groundedWheelCount > 0)
-            {
-                Vector3 targetUp = _groundNormal;
-                Vector3 currentUp = transform.up;
-                Vector3 rollAxis = Vector3.Cross(currentUp, targetUp);
-                float rollAngle = Vector3.Angle(currentUp, targetUp);
-
-                if (rollAngle > 1f)
-                    rb.AddTorque(rollAxis * rollAngle * StabilityRollTorque, ForceMode.Acceleration);
-
-                rb.AddForce(-_groundNormal * StabilityDownForce, ForceMode.Acceleration);
-            }
+            Vector3 rollAxis = Vector3.Cross(transform.up, _groundNormal);
+            if (rollAxis.sqrMagnitude > .0003f)
+                rb.AddTorque(rollAxis * StabilityRollTorque, ForceMode.Acceleration);
+            rb.AddForce(-_groundNormal * StabilityDownForce, ForceMode.Force);
         }
 
         private void ApplyJump(Rigidbody rb)
@@ -899,7 +1015,7 @@ namespace UdonSharp.CE.NetPhysics
         {
             BoxCollider box = GetComponent<BoxCollider>();
             _groundProbeCenter = box != null ? box.center : Vector3.zero;
-            _groundProbeHalfHeight = box != null ? box.size.y * 0.5f : 0.5f;
+            _groundProbeHalfExtents = box != null ? box.size * 0.5f : Vector3.one * 0.5f;
             _groundProbeReady = true;
         }
 
@@ -912,9 +1028,23 @@ namespace UdonSharp.CE.NetPhysics
             _groundedWheelCount = 0;
 
             // Triggers are ignored: a boost pad or a goal mouth is not something to drive on.
-            float reach = transform.TransformVector(Vector3.up * _groundProbeHalfHeight).magnitude + GroundedThreshold;
-            Ray ray = new Ray(transform.TransformPoint(_groundProbeCenter), -transform.up);
-            bool hitGround = Physics.Raycast(ray, out RaycastHit hit, reach, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            float reach = transform.TransformVector(Vector3.up * _groundProbeHalfExtents.y).magnitude + GroundedThreshold;
+            Vector3 normal = Vector3.zero;
+            for (int i = 0; i < 4; i++)
+            {
+                float x = _groundProbeHalfExtents.x * ((i & 1) == 0 ? -.7f : .7f);
+                float z = _groundProbeHalfExtents.z * (i < 2 ? -.75f : .75f);
+                Ray ray = new Ray(transform.TransformPoint(_groundProbeCenter + new Vector3(x, 0f, z)), -transform.up);
+                if (Physics.Raycast(ray, out RaycastHit hit, reach, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
+                    && Vector3.Dot(hit.normal, Vector3.up) > .25f)
+                {
+                    normal += hit.normal;
+                    _groundedWheelCount++;
+                }
+            }
+            bool hitGround = _groundedWheelCount > 0;
+            if (hitGround)
+                _groundNormal = normal.normalized;
             if (_takingOff)
             {
                 // A car that has just jumped is still within reach of the ground for several ticks, and
@@ -922,24 +1052,16 @@ namespace UdonSharp.CE.NetPhysics
                 // granted -- neither could ever be used. It stays airborne until it is out of reach or
                 // has stopped moving away. A queued impulse has not changed the velocity until PhysX
                 // takes its next step, so until then there is nothing to read.
-                if (_physicsSteps == _takeOffStep || (hitGround && Vector3.Dot(rb.velocity, hit.normal) > TakeOffSpeed))
+                if (_physicsSteps == _takeOffStep || (hitGround && Vector3.Dot(rb.velocity, _groundNormal) > TakeOffSpeed))
                 {
                     _isGrounded = false;
+                    _groundedWheelCount = 0;
                     return;
                 }
                 _takingOff = false;
             }
 
-            if (hitGround)
-            {
-                _isGrounded = true;
-                _groundNormal = hit.normal;
-                _groundedWheelCount = 4;
-            }
-            else
-            {
-                _isGrounded = false;
-            }
+            _isGrounded = hitGround;
         }
     }
 }

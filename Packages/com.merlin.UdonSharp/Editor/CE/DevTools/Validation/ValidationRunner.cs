@@ -141,6 +141,7 @@ namespace UdonSharp.CE.Editor.DevTools.Validation
             validators.Add(new SyncModeValidator());
             validators.Add(new BandwidthValidator());
             validators.Add(new PersistenceSizeValidator());
+            validators.Add(new NetPhysicsValidator());
 
             // Also try dynamic discovery for extensibility
             try
@@ -299,4 +300,3 @@ namespace UdonSharp.CE.Editor.DevTools.Validation
         #endregion
     }
 }
-
